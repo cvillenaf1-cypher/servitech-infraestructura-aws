@@ -1,7 +1,7 @@
 BEGIN;
 
 -- La contraseña se asigna después mediante el prompt interactivo de psql.
-CREATE ROLE servitech_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+CREATE ROLE servitech_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
     NOINHERIT NOREPLICATION NOBYPASSRLS;
 
 GRANT CONNECT ON DATABASE servitech TO servitech_app;

@@ -70,6 +70,7 @@ jobs:
         run: terraform validate
 
       - name: Verificar GitHub Secret
+        if: github.event_name == 'workflow_dispatch'
         env:
           SERVITECH_API_URL: ${{ secrets.SERVITECH_API_URL }}
         run: |

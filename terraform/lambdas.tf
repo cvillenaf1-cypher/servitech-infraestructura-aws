@@ -209,7 +209,7 @@ resource "aws_lambda_function" "actualizar_estado" {
       DB_PORT              = tostring(aws_db_instance.postgres.port)
       DB_NAME              = aws_db_instance.postgres.db_name
       DB_USER              = local.database_app_username
-      EVENT_BUS_ARN        = var.lambda4_event_bus_arn == null ? "" : var.lambda4_event_bus_arn
+      EVENT_BUS_ARN        = aws_cloudwatch_event_bus.servitech_servicios.arn
       COGNITO_USER_POOL_ID = aws_cognito_user_pool.servitech.id
     }
   }
@@ -313,10 +313,13 @@ resource "aws_lambda_function" "gestionar_evidencias" {
   ]
 }
 
+# Conservar la politica existente al eliminar count.
+moved {
+  from = aws_iam_role_policy.lambda4_eventbridge_publish[0]
+  to   = aws_iam_role_policy.lambda4_eventbridge_publish
+}
 
 resource "aws_iam_role_policy" "lambda4_eventbridge_publish" {
-  count = var.lambda4_event_bus_arn == null ? 0 : 1
-
   name = "${local.name_prefix}-lambda4-eventbridge-publish"
   role = aws_iam_role.lambda4_exec.id
 
@@ -325,10 +328,11 @@ resource "aws_iam_role_policy" "lambda4_eventbridge_publish" {
     Statement = [{
       Effect   = "Allow"
       Action   = "events:PutEvents"
-      Resource = var.lambda4_event_bus_arn
+      Resource = aws_cloudwatch_event_bus.servitech_servicios.arn
     }]
   })
 }
+
 
 
 # Conserva la política si la entrada opcional anterior ya la había creado.
