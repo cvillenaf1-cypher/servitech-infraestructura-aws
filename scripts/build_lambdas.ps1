@@ -42,7 +42,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot "lambda\shared\servitech_authz.py") `
         -Destination (Join-Path $packageDirectory "servitech_authz.py") -Force
 
-    foreach ($functionName in @("registrar_servicio", "consultar_servicio", "actualizar_diagnostico", "actualizar_estado", "gestionar_evidencias")) {
+    foreach ($functionName in @("registrar_servicio", "consultar_servicio", "actualizar_diagnostico", "actualizar_estado", "gestionar_evidencias", "enviar_notificacion", "publicar_tiempo_real", "reintentar_outbox")) {
         $source = Join-Path $repoRoot "lambda\$functionName\lambda_function.py"
         Copy-Item -LiteralPath $source -Destination (Join-Path $packageDirectory "lambda_function.py") -Force
         $zipPath = Join-Path $buildDirectory "$functionName.zip"

@@ -36,7 +36,10 @@ for nombre in \
   consultar_servicio \
   actualizar_diagnostico \
   actualizar_estado \
-  gestionar_evidencias
+  gestionar_evidencias \
+  enviar_notificacion \
+  publicar_tiempo_real \
+  reintentar_outbox
 do
   cp "lambda/$nombre/lambda_function.py" \
     "$package_directory/lambda_function.py"

@@ -312,8 +312,41 @@ def publicar_evento_pendiente(connection, event_id, cambio, telefono):
     if not bus_arn:
         return False
 
+    # Reservar el evento de forma atomica durante 3 minutos.
+    # Scheduler usara el mismo mecanismo para evitar
+    # publicaciones simultaneas.
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE public.servicio_outbox
+                SET intentos = intentos + 1,
+                    disponible_desde =
+                        CURRENT_TIMESTAMP + INTERVAL '3 minutes'
+                WHERE event_id = %s
+                  AND publicado_en IS NULL
+                  AND disponible_desde <= CURRENT_TIMESTAMP
+                RETURNING disponible_desde;
+                """,
+                (event_id,),
+            )
+            reserva = cursor.fetchone()
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        print("ActualizarEstado: no se pudo reservar el evento.")
+        return False
+
+    if reserva is None:
+        # Otro proceso ya lo reservo o ya fue publicado.
+        return False
+
+    reservado_hasta = reserva[0]
+
     detalle = {
-        "event_id": event_id,
+        "event_id": str(event_id),
         "servicio_id": cambio["servicio_id"],
         "version": cambio["version"],
         "cliente_sub": cambio["cliente_sub"],
@@ -335,26 +368,53 @@ def publicar_evento_pendiente(connection, event_id, cambio, telefono):
             resultado.get("FailedEntryCount", 1) != 0
             or not resultado.get("Entries", [{}])[0].get("EventId")
         ):
-            return False
+            raise RuntimeError("EventBridge no confirmo el evento")
 
+        # Marcar como publicado solo si esta reserva
+        # sigue perteneciendo a este proceso.
         with connection.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE public.servicio_outbox
                 SET publicado_en = CURRENT_TIMESTAMP
                 WHERE event_id = %s
-                  AND publicado_en IS NULL;
+                  AND publicado_en IS NULL
+                  AND disponible_desde = %s;
                 """,
-                (event_id,),
+                (event_id, reservado_hasta),
             )
+            actualizado = cursor.rowcount == 1
 
         connection.commit()
-        return True
+        return actualizado
 
     except Exception:
         connection.rollback()
+
+        # Programar un nuevo intento si la reserva
+        # todavia pertenece a este proceso.
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE public.servicio_outbox
+                    SET disponible_desde =
+                        CURRENT_TIMESTAMP + INTERVAL '1 minute'
+                    WHERE event_id = %s
+                      AND publicado_en IS NULL
+                      AND disponible_desde = %s;
+                    """,
+                    (event_id, reservado_hasta),
+                )
+
+            connection.commit()
+
+        except Exception:
+            connection.rollback()
+
         print("ActualizarEstado: evento pendiente de reintento.")
         return False
+
 
 
 def verificar_rol_estado(event):
