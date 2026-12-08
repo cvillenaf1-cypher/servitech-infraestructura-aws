@@ -29,8 +29,20 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "No se pudieron instalar las dependencias Linux para Python 3.12."
     }
+    $certificatePath = Join-Path $repoRoot "lambda\certs\amazon-trust-roots.pem"
 
-    foreach ($functionName in @("registrar_servicio", "consultar_servicio")) {
+    if (-not (Test-Path -LiteralPath $certificatePath)) {
+        throw "No se encontro el archivo de certificados de Amazon."
+    }
+
+    Copy-Item -LiteralPath $certificatePath `
+        -Destination (Join-Path $packageDirectory "amazon-trust-roots.pem") `
+        -Force
+
+    Copy-Item -Path (Join-Path $repoRoot "lambda\shared\*.py") `
+        -Destination $packageDirectory -Force
+
+    foreach ($functionName in @("registrar_servicio", "consultar_servicio", "actualizar_diagnostico", "actualizar_estado", "gestionar_evidencias", "enviar_notificacion", "publicar_tiempo_real")) {
         $source = Join-Path $repoRoot "lambda\$functionName\lambda_function.py"
         Copy-Item -LiteralPath $source -Destination (Join-Path $packageDirectory "lambda_function.py") -Force
         $zipPath = Join-Path $buildDirectory "$functionName.zip"
@@ -59,5 +71,10 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED) as archive:
     }
 }
 finally {
+    $resolvedTemporary = [System.IO.Path]::GetFullPath($temporaryDirectory)
+    $resolvedBuild = [System.IO.Path]::GetFullPath($buildDirectory).TrimEnd('\') + '\'
+    if (-not $resolvedTemporary.StartsWith($resolvedBuild, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "La ruta temporal no pertenece a build; no se elimina."
+    }
     Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force
 }

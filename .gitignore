@@ -20,6 +20,8 @@ crash.*.log
 # to change depending on the environment.
 *.tfvars
 *.tfvars.json
+!terraform/environments/dev.tfvars
+!terraform/environments/prod.tfvars
 
 # Ignore override files as they are usually used to override resources locally and so
 # are not checked in
@@ -48,6 +50,7 @@ credentials.json
 .env
 .env.*
 *.pem
+!lambda/certs/amazon-trust-roots.pem
 *.key
 *.p12
 *.pfx
@@ -73,3 +76,6 @@ Desktop.ini
 
 # Lambda build artifacts
 build/
+
+__pycache__/
+*.py[cod]
