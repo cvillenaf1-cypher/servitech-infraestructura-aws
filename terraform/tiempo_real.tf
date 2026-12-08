@@ -37,6 +37,26 @@ resource "aws_iam_role_policy" "publicar_tiempo_real_appsync" {
 }
 
 # Lambda PublicarTiempoReal
+resource "aws_iam_role_policy" "tiempo_real_audiencia" {
+  role = aws_iam_role.publicar_tiempo_real_exec.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.consultar_servicio.arn },
+      {
+        Effect    = "Allow", Action = "dynamodb:UpdateItem"
+        Resource  = aws_dynamodb_table.notificaciones_idempotencia.arn
+        Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["realtime:*"] } }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["cognito-idp:ListUsers", "cognito-idp:AdminGetUser", "cognito-idp:AdminListGroupsForUser"]
+        Resource = aws_cognito_user_pool.servitech.arn
+      }
+    ]
+  })
+}
+
 resource "aws_lambda_function" "publicar_tiempo_real" {
   function_name = "${local.name_prefix}-publicar-tiempo-real"
   role          = aws_iam_role.publicar_tiempo_real_exec.arn
@@ -46,20 +66,24 @@ resource "aws_lambda_function" "publicar_tiempo_real" {
   handler       = "lambda_function.lambda_handler"
 
   memory_size = 256
-  timeout     = 20
+  timeout     = 120
 
   filename         = "${path.module}/../build/publicar_tiempo_real.zip"
   source_code_hash = filebase64sha256("${path.module}/../build/publicar_tiempo_real.zip")
 
   environment {
     variables = {
-      APPSYNC_GRAPHQL_URL = aws_appsync_graphql_api.servitech_tiempo_real.uris["GRAPHQL"]
+      APPSYNC_GRAPHQL_URL         = aws_appsync_graphql_api.servitech_tiempo_real.uris["GRAPHQL"]
+      CONSULTAR_SERVICIO_FUNCTION = aws_lambda_function.consultar_servicio.arn
+      COGNITO_USER_POOL_ID        = aws_cognito_user_pool.servitech.id
+      REALTIME_PROGRESS_TABLE     = aws_dynamodb_table.notificaciones_idempotencia.name
     }
   }
 
   depends_on = [
     aws_iam_role_policy_attachment.publicar_tiempo_real_logs,
-    aws_iam_role_policy.publicar_tiempo_real_appsync
+    aws_iam_role_policy.publicar_tiempo_real_appsync,
+    aws_iam_role_policy.tiempo_real_audiencia
   ]
 }
 
@@ -70,38 +94,6 @@ resource "aws_lambda_permission" "eventbridge_publicar_tiempo_real" {
   function_name = aws_lambda_function.publicar_tiempo_real.function_name
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.servicio_tiempo_real.arn
-}
-
-# Cola para eventos que EventBridge no pueda entregar
-resource "aws_sqs_queue" "tiempo_real_dlq" {
-  name                      = "${local.name_prefix}-tiempo-real-dlq"
-  message_retention_seconds = 1209600
-  sqs_managed_sse_enabled   = true
-}
-
-# Permiso de EventBridge sobre la DLQ
-resource "aws_sqs_queue_policy" "tiempo_real_dlq_eventbridge" {
-  queue_url = aws_sqs_queue.tiempo_real_dlq.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-
-      Principal = {
-        Service = "events.amazonaws.com"
-      }
-
-      Action   = "sqs:SendMessage"
-      Resource = aws_sqs_queue.tiempo_real_dlq.arn
-
-      Condition = {
-        ArnEquals = {
-          "aws:SourceArn" = aws_cloudwatch_event_rule.servicio_tiempo_real.arn
-        }
-      }
-    }]
-  })
 }
 
 # Conectar regla de EventBridge con PublicarTiempoReal
@@ -118,12 +110,12 @@ resource "aws_cloudwatch_event_target" "servicio_tiempo_real_lambda" {
   }
 
   dead_letter_config {
-    arn = aws_sqs_queue.tiempo_real_dlq.arn
+    arn = aws_sqs_queue.notificaciones_dlq.arn
   }
 
   depends_on = [
     aws_lambda_permission.eventbridge_publicar_tiempo_real,
-    aws_sqs_queue_policy.tiempo_real_dlq_eventbridge
+    aws_sqs_queue_policy.errores_eventbridge
   ]
 }
 
@@ -137,7 +129,7 @@ resource "aws_iam_role_policy" "publicar_tiempo_real_dlq" {
     Statement = [{
       Effect   = "Allow"
       Action   = "sqs:SendMessage"
-      Resource = aws_sqs_queue.tiempo_real_dlq.arn
+      Resource = aws_sqs_queue.notificaciones_dlq.arn
     }]
   })
 }
@@ -151,7 +143,7 @@ resource "aws_lambda_function_event_invoke_config" "publicar_tiempo_real" {
 
   destination_config {
     on_failure {
-      destination = aws_sqs_queue.tiempo_real_dlq.arn
+      destination = aws_sqs_queue.notificaciones_dlq.arn
     }
   }
 

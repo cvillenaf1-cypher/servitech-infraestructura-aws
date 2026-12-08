@@ -61,21 +61,11 @@ resource "aws_iam_role_policy" "enviar_notificacion_access" {
       {
         Effect = "Allow"
         Action = [
-          "sqs:ReceiveMessage",
-          "sqs:DeleteMessage",
-          "sqs:ChangeMessageVisibility",
-          "sqs:GetQueueAttributes"
-        ]
-        Resource = aws_sqs_queue.notificaciones.arn
-      },
-      {
-        Effect = "Allow"
-        Action = [
-          "dynamodb:PutItem",
           "dynamodb:GetItem",
           "dynamodb:UpdateItem"
         ]
-        Resource = aws_dynamodb_table.notificaciones_idempotencia.arn
+        Resource  = aws_dynamodb_table.notificaciones_idempotencia.arn
+        Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["????????-????-????-????-????????????"] } }
       },
       {
         Effect   = "Allow"
@@ -103,6 +93,7 @@ resource "aws_lambda_function" "enviar_notificacion" {
   environment {
     variables = {
       NOTIFICACIONES_TABLE = aws_dynamodb_table.notificaciones_idempotencia.name
+      SMS_RELEVANT_STATES  = jsonencode(var.sms_relevant_states)
     }
   }
 
@@ -112,17 +103,45 @@ resource "aws_lambda_function" "enviar_notificacion" {
   ]
 }
 
-# Activar la Lambda cuando SQS reciba mensajes
-resource "aws_lambda_event_source_mapping" "enviar_notificacion_sqs" {
-  event_source_arn = aws_sqs_queue.notificaciones.arn
-  function_name    = aws_lambda_function.enviar_notificacion.arn
 
-  batch_size              = 10
-  function_response_types = ["ReportBatchItemFailures"]
+resource "aws_iam_role_policy" "notificaciones_dlq" {
+  role = aws_iam_role.enviar_notificacion_exec.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.notificaciones_dlq.arn }]
+  })
+}
 
-  enabled = true
+resource "aws_lambda_function_event_invoke_config" "enviar_notificacion" {
+  function_name                = aws_lambda_function.enviar_notificacion.function_name
+  maximum_retry_attempts       = 2
+  maximum_event_age_in_seconds = 3600
+  destination_config {
+    on_failure { destination = aws_sqs_queue.notificaciones_dlq.arn }
+  }
+  depends_on = [aws_iam_role_policy.notificaciones_dlq]
+}
 
-  depends_on = [
-    aws_iam_role_policy.enviar_notificacion_access
-  ]
+# Asociar posteriormente al rol operativo autorizado; no se concede a las Lambda.
+resource "aws_iam_policy" "revisar_reenviar_dlq" {
+  name = "${local.name_prefix}-revisar-reenviar-dlq"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"]
+        Resource = aws_sqs_queue.notificaciones_dlq.arn
+      },
+      {
+        Effect   = "Allow", Action = "lambda:InvokeFunction"
+        Resource = [aws_lambda_function.enviar_notificacion.arn, aws_lambda_function.publicar_tiempo_real.arn]
+      },
+      {
+        Effect    = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+        Resource  = aws_dynamodb_table.notificaciones_idempotencia.arn
+        Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["????????-????-????-????-????????????"] } }
+      }
+    ]
+  })
 }

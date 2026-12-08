@@ -26,8 +26,8 @@ config_falso.Config = MagicMock()
 ruta = (
     Path(__file__).resolve().parents[1]
     / "lambda"
-    / "reintentar_outbox"
-    / "lambda_function.py"
+    / "shared"
+    / "outbox_dispatch.py"
 )
 
 with patch.dict(sys.modules, {
@@ -52,6 +52,7 @@ class PruebasReintentarOutbox(unittest.TestCase):
             self.cursor
         )
 
+        self.cursor.fetchone.return_value = (0,)
         self.event_id = uuid.uuid4()
         self.fila = (
             self.event_id,
@@ -157,7 +158,7 @@ class PruebasReintentarOutbox(unittest.TestCase):
                 return_value=[],
             ),
         ):
-            resultado = modulo.lambda_handler({}, None)
+            resultado = modulo.dispatch_pending({}, None)
 
         self.assertEqual(resultado["procesados"], 0)
         self.assertEqual(resultado["fallidos"], 0)

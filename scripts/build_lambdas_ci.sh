@@ -29,7 +29,7 @@ python -m pip install \
 cp lambda/certs/amazon-trust-roots.pem \
   "$package_directory/amazon-trust-roots.pem"
 
-cp lambda/shared/servitech_authz.py "$package_directory/servitech_authz.py"
+cp lambda/shared/*.py "$package_directory/"
 
 for nombre in \
   registrar_servicio \
@@ -38,8 +38,7 @@ for nombre in \
   actualizar_estado \
   gestionar_evidencias \
   enviar_notificacion \
-  publicar_tiempo_real \
-  reintentar_outbox
+  publicar_tiempo_real
 do
   cp "lambda/$nombre/lambda_function.py" \
     "$package_directory/lambda_function.py"

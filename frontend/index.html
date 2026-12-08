@@ -66,6 +66,10 @@
               <input id="equipo" name="equipo" type="text" maxlength="150" placeholder="Ej.: Laptop Lenovo ThinkPad" required>
               <label for="descripcion">Descripción</label>
               <textarea id="descripcion" name="descripcion" rows="4" placeholder="Describe el motivo del servicio" required></textarea>
+              <label for="numero-serie">Número de serie</label>
+              <input id="numero-serie" name="numero_serie" maxlength="150" required>
+              <label for="fecha-recepcion">Fecha y hora de recepción</label>
+              <input id="fecha-recepcion" name="fecha_recepcion" type="datetime-local" required>
               <button id="register-button" type="submit">Registrar servicio</button>
             </fieldset>
             <p id="register-status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -92,7 +96,47 @@
               <div><dt>Equipo</dt><dd id="result-equipo"></dd></div>
               <div><dt>Descripción</dt><dd id="result-descripcion"></dd></div>
               <div><dt>Fecha de registro</dt><dd id="result-fecha_registro"></dd></div>
+              <div><dt>Serie</dt><dd id="result-numero_serie"></dd></div>
+              <div><dt>Recepción</dt><dd id="result-fecha_recepcion"></dd></div>
+              <div><dt>Diagnóstico</dt><dd id="result-diagnostico"></dd></div>
+              <div><dt>Tratamiento</dt><dd id="result-tratamiento"></dd></div>
+              <div><dt>Presupuesto</dt><dd id="result-presupuesto"></dd></div>
+              <div><dt>Estado</dt><dd id="result-estado"></dd></div>
+              <div><dt>Versión</dt><dd id="result-version"></dd></div>
+              <div><dt>Sede</dt><dd id="result-sede_id"></dd></div>
             </dl>
+            <p id="realtime-status" class="status" role="status"></p>
+            <form id="diagnosis-form" hidden>
+              <h3>Diagnóstico y presupuesto</h3>
+              <fieldset id="diagnosis-fields">
+                <label for="diagnostico">Diagnóstico</label><textarea id="diagnostico" name="diagnostico"></textarea>
+                <label for="tratamiento">Tratamiento</label><textarea id="tratamiento" name="tratamiento"></textarea>
+                <label for="presupuesto">Presupuesto</label><input id="presupuesto" name="presupuesto" type="number" min="0" step="0.01">
+                <button type="submit">Guardar diagnóstico</button>
+              </fieldset>
+            </form>
+            <form id="state-form" hidden>
+              <h3>Actualizar estado</h3>
+              <fieldset id="state-fields">
+                <label for="estado">Nuevo estado</label><input id="estado" name="estado" maxlength="60" required>
+                <button type="submit">Guardar estado</button>
+              </fieldset>
+            </form>
+            <form id="upload-form">
+              <h3>Evidencias</h3>
+              <fieldset id="upload-fields">
+                <label for="evidence-file">Foto o documento</label><input id="evidence-file" type="file" accept="image/jpeg,image/png,application/pdf" required>
+                <button type="submit">Subir evidencia</button>
+              </fieldset>
+            </form>
+            <form id="download-form">
+              <fieldset id="download-fields">
+                <label for="evidence-key">Clave de evidencia guardada</label><input id="evidence-key" required>
+                <p class="hint">Guarda la clave después de subir el archivo para descargarlo más tarde.</p>
+                <button type="submit">Descargar evidencia</button>
+              </fieldset>
+            </form>
+            <p id="operation-status" class="status" role="status"></p>
           </div>
         </section>
       </div>

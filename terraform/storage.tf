@@ -68,6 +68,11 @@ resource "aws_s3_bucket_policy" "evidencias_https" {
   ]
 }
 
+resource "aws_s3_bucket_notification" "evidencias" {
+  bucket      = aws_s3_bucket.evidencias.id
+  eventbridge = true
+}
+
 resource "aws_s3_bucket_cors_configuration" "evidencias" {
   bucket = aws_s3_bucket.evidencias.id
 

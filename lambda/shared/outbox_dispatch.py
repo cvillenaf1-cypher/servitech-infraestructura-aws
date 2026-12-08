@@ -191,17 +191,19 @@ def publicar_pendiente(connection, cliente_eventbridge, fila):
             intentos,
         )
 
-        logger.warning(
-            "Evento pendiente de reintento: %s",
-            event_id,
-        )
+        print(json.dumps({"outbox_failure": 1}))
         return False
 
 
-def lambda_handler(event, context):
+def dispatch_pending(event, context):
     connection = get_connection()
 
     try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM public.servicio_outbox WHERE publicado_en IS NULL;")
+            pending_count = cursor.fetchone()[0]
+        connection.commit()
+        print(json.dumps({"outbox_pending": pending_count}))
         pendientes = reclamar_pendientes(connection)
 
         if not pendientes:
@@ -220,6 +222,8 @@ def lambda_handler(event, context):
         publicados = 0
 
         for fila in pendientes:
+            if context is not None and context.get_remaining_time_in_millis() < 15000:
+                break  # Las reservas no publicadas vencen autom?ticamente.
             if publicar_pendiente(
                 connection, cliente_eventbridge, fila
             ):
@@ -233,9 +237,7 @@ def lambda_handler(event, context):
 
     except Exception:
         connection.rollback()
-        logger.exception(
-            "Fallo general al procesar el outbox"
-        )
+        logger.error("Fallo general al procesar el outbox")
         raise
 
     finally:

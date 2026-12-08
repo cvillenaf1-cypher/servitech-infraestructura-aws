@@ -10,7 +10,197 @@ La referencia es exclusivamente la Página 3 del diagrama oficial, junto con
 las contribuciones existentes y el [PR #1 de Checkov](https://github.com/cvillenaf1-cypher/servitech-infraestructura-aws/pull/1).
 No se incorpora el diagrama al repositorio. La región predeterminada es
 `us-east-2`; la región efectiva todavía depende de la configuración de despliegue.
-Se conserva el stage `dev`, el backend y el workspace.
+`api_stage_name` debe coincidir con el workspace `dev` o `prod`; `default`
+no puede desplegar. Se conservan las siete Lambda y las protecciones de datos.
+
+### Ambientes y despliegue manual
+
+Una cuenta principal y región compartidas; recursos con prefijos `servitech-dev`
+y `servitech-prod`. Los presets públicos están en `terraform/environments/`.
+Los permisos Lambda, origen CloudFront y WAF usan el stage de su propia API.
+RDS, Cognito, VPC, buckets, claves y configuración del portal son independientes.
+
+| Root / workspace | Bucket (configuración externa) | Clave S3 exacta |
+| --- | --- | --- |
+| Principal / dev | `TF_STATE_BUCKET` principal | `env:/dev/lab09/dev/terraform.tfstate` |
+| Principal / prod | mismo bucket principal | `env:/prod/lab09/dev/terraform.tfstate` |
+| Histórico / default, bloqueado | bucket anterior | `lab09/dev/terraform.tfstate` |
+| Destino Backup / prod | bucket exclusivo de la segunda cuenta | `env:/prod/servitech/backup/terraform.tfstate` |
+
+Se conserva intencionalmente `lab09/dev/terraform.tfstate`, incluso para PROD;
+`workspace_key_prefix = "env:"` hace explícito el valor histórico del
+[backend S3](https://developer.hashicorp.com/terraform/language/backend/s3).
+Los lockfiles añaden `.tflock` a cada clave. No se ha leído ni movido estado remoto.
+Detener los workflows heredados antes de la transición. Antes de habilitar
+despliegues, inventariar los objetos/versiones existentes
+(también el posible `env:/prod/lab09/dev/terraform.tfstate`), guardar respaldo y
+decidir qué estado contiene realmente DEV. Si vive en `default`, necesita una
+transición administrativa aprobada hacia `dev`, conservando el original fuera
+de escritura. No copiarlo a dos estados activos ni iniciar un DEV vacío sobre
+recursos existentes. Cambiar `servitech-default` a `servitech-dev` puede exigir
+una migración de recursos/datos: detenerse ante reemplazos de RDS/Cognito.
+La inicialización de Actions usa `-reconfigure`, nunca `-migrate-state`, y no
+crea workspaces explícitamente; preparar sus estados antes de habilitarla.
+
+Crear [GitHub Environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+`dev-plan`/`dev` (solo `development`) y `prod-plan`/`prod` (solo `main`).
+Los sufijos `-plan` son Environments GitHub, nunca workspaces Terraform:
+solo existen `dev` y `prod`. `prod` mantiene revisores para apply,
+impedir autoaprobación/bypass y protección de `main`;
+comprobar que el plan de GitHub permite esas reglas antes de habilitarlo.
+En **cada** Environment configurar, sin usar secretos globales compartidos:
+
+| Tipo | Nombres y contenido |
+| --- | --- |
+| Variables | `AWS_REGION`, `AWS_ACCOUNT_ID` (misma cuenta principal), `TF_STATE_BUCKET` (mismo bucket), `DEPLOYMENT_READY=true` solo tras la preparación administrativa |
+| Rol exclusivo por operación | Solo `AWS_PLAN_ROLE_ARN` en `dev-plan`/`prod-plan`; solo `AWS_DEPLOY_ROLE_ARN` en `dev`/`prod`. Cuatro roles distintos; sin copias globales de estos secretos ni del antiguo `AWS_ROLE_ARN` |
+| Secreto obligatorio común | `DATABASE_APP_SECRET_ARN` propio de DEV o PROD, con el mismo valor en su pareja plan/apply |
+| Secreto de configuración | `TF_CONFIG_JSON`: objeto JSON; DEV admite `{}`; PROD exige `{"api_gateway_logging":{"existing_cloudwatch_role_arn":"<ARN real obtenido de DEV>"}}` |
+
+Mantener idénticos variables y parámetros Terraform en cada pareja plan/apply;
+solo cambia el rol. Una diferencia de configuración obliga a revisar otra huella.
+
+El workflow inyecta todas las variables obligatorias (`primary_account_id`,
+`database_app_secret_arn`) y región; el preset fija stage y propietario de logs.
+`TF_CONFIG_JSON` permite `database_app_secret_kms_key_arn`, `database_storage_kms_key_arn`,
+`create_database_storage_kms_key`, `lambda4_reserved_concurrency`, `log_retention_days`,
+`operational_alarm_actions`, `sms_relevant_states`, `frontend_domain`,
+`backup_configuration`, `backup_copy` y el ARN del rol regional; se mantienen los
+defaults del módulo cuando se omiten. Dominios DEV/PROD distintos y zona existente;
+ACM se genera en `us-east-1`. SMS y Backup siguen desactivados sin acuerdo explícito.
+El preset PROD crea una CMK RDS para instalaciones nuevas. Para una RDS existente,
+conservar sus valores reales mediante `TF_CONFIG_JSON`; no usar el preset para
+cambiar su cifrado ni forzar un reemplazo. Una clave `aws/rds` exige una futura
+migración de datos aprobada antes de habilitar la copia entre cuentas.
+
+Configurar [OIDC en IAM](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+con `StringEquals` para audiencia `sts.amazonaws.com` y un único sujeto exacto
+por rol: `repo:<owner>/<repo>:environment:dev-plan`, `...:prod-plan`, `...:dev`
+o `...:prod`, respectivamente. Los roles apply solo confían en `dev`/`prod`,
+nunca en `*-plan`, sujetos antiguos de rama ni comodines. Los roles plan no
+reciben `sts:AssumeRole` hacia roles apply; estos tampoco confían en los roles
+plan como principales AWS. Retirar autorizaciones heredadas que permitan ese
+salto. Esta separación requiere actualizar las políticas reales externamente.
+Roles separados por ambiente/operación: plan solo lectura de recursos y estado;
+ambos necesitan crear/eliminar únicamente su `.tflock`. Despliegue escribe solo
+su clave de estado; ninguno debe borrar el state. Limitar `s3:ListBucket` a los
+prefijos necesarios para workspaces y KMS a la clave del backend; restringir
+acciones de recursos a su prefijo, región y cuenta, `iam:PassRole` a roles/servicios
+previstos y permisos globales a CloudFront/WAF/ACM necesarios. Solo el rol DEV
+puede gestionar `/account` de API Gateway; PROD no debe modificarlo. Las políticas
+IAM reales y el bucket cifrado/versionado con bloqueo son requisitos externos.
+
+`deploy-dev.yml` sirve ambos ambientes: ejecutar manualmente `plan`, revisar
+acciones y valores completos mediante acceso administrativo privado y registrar
+el SHA/huella del resumen. Ejecutar después `apply` desde la misma revisión con
+`reviewed_commit` y `reviewed_digest`. El nuevo plan completo (incluidos valores
+sensibles, estado y configuración, salvo timestamp y metadatos de sesión STS
+del datasource de identidad; su cuenta sí se compara) debe producir la misma
+huella; si cambia, repetir la revisión. No se suben planes, JSON ni logs privados;
+se eliminan del runner. El resumen publica solo tipos/nombres estáticos/acciones.
+Para comprobar valores completos, reproducir el plan privado con Terraform 1.16.2,
+los mismos ZIP, presets y configuración y credenciales del rol plan. Usar
+`AWS_PROFILE` o credenciales temporales, sin cambiar la variable `aws_profile`.
+Revisar el plan con `terraform show` y exportar su JSON a un archivo privado.
+Con `TF_OPERATION=plan`, `TF_WORKSPACE=dev|prod`, `GITHUB_SHA` igual al SHA
+revisado y los mismos `TF_STATE_BUCKET`, `AWS_ACCOUNT_ID` y `AWS_REGION`, definir
+`TF_PLAN_JSON` y `GITHUB_STEP_SUMMARY` como rutas privadas y `REVIEWED_COMMIT`/
+`REVIEWED_DIGEST` con el SHA/huella del resumen de Actions. Ejecutar
+`python scripts/terraform_release.py verify`: exige exactamente la misma huella
+con la misma normalización que apply, sin necesitar el rol de despliegue.
+Si difiere, detenerse y repetir plan/revisión. No adjuntar plan/JSON a Actions
+ni al repositorio; eliminarlos del equipo tras la revisión privada.
+Concurrencia por ambiente y bloqueo S3 serializan operaciones sobre el estado.
+CI de PR no usa AWS/OIDC, backends ni pruebas contra el servicio desplegado.
+
+DEV es el único propietario del ajuste regional de logs. Adoptar/importar allí
+el ajuste y su rol preexistentes, sin duplicarlos; luego entregar el output
+`api_gateway_cloudwatch_role_arn` a PROD. Mantener la misma región en ambos.
+Backup se prepara administrativamente en el root separado, workspace `prod`,
+con sesión/perfil, bucket y directorio de inicialización propios de la segunda
+cuenta (nunca los del workflow principal). Si existe estado local del destino
+(`terraform/backup-destination/terraform.tfstate`, o `terraform.tfstate.d/<workspace>/terraform.tfstate`),
+respaldarlo y aprobar por separado su traslado antes de usar el backend S3 nuevo.
+Sus entradas obligatorias son `region`, `destination_account_id`, `source_account_id`,
+`organization_id`, `source_backup_role_arn` y `vault_name`. Coordinar la creación
+del rol Backup de PROD y el vault destino antes de configurar `backup_copy` con
+sus outputs `vault_arn`/`kms_key_arn`; no activar copia hasta verificar Organizations,
+regiones y políticas. No se crean Organizations ni se habilitan servicios aquí.
+
+Según las referencias locales, los tres commits exclusivos de `origin/development`
+son `d064ea1` y `932dd90` (merges de workflows) y `5fb3169` (commit vacío).
+Antes de incorporar esta rama mediante PR, actualizar/verificar referencias y
+comparar los dos padres de esos merges. Integrar por PR coordinado conservando
+la historia de `development` y resolver workflows con esta configuración manual;
+no hacer cherry-pick ciego de merges, reset ni reemplazar development con main.
+No se ha fusionado ninguna rama ni incorporado commits automáticamente.
+
+### Integración final y requisitos de despliegue
+
+- Siete Lambda: el trabajador anterior vive ahora en
+  `lambda/shared/outbox_dispatch.py`, dentro de ActualizarEstado. Scheduler
+  usa IAM cada minuto; la entrada interna no se acepta por HTTP. Conserva
+  reservas, `SKIP LOCKED`, reintentos y el UUID original después del COMMIT.
+- EventBridge invoca directamente PublicarTiempoReal y EnviarNotificacion.
+  Una SQS Standard recibe fallos de entrega y destinos Lambda OnFailure.
+  `scripts/replay_dlq.py` inspecciona sin cuerpos/PII; solo reenvía un ID
+  revisado con `--message-id` y `--execute`, sin regenerar el evento.
+  Usa un archivo JSON local con el output `dlq_replay_config` y un operador
+  al que se asocie `dlq_operator_policy_arn`. No hay consumidor automático.
+- Las colas anteriores `notificaciones` y `tiempo_real_dlq` se desvinculan
+  del estado con `destroy = false`: revisar y drenar sus mensajes antes de
+  eliminarlas manualmente. No se borra su contenido durante la transición.
+- AppSync autoriza cada suscripción por servicio mediante ConsultarServicio.
+  Lambda 6 vuelve a leer asignaciones y grupos Cognito al publicar por destinatario;
+  Cliente recibe solo por propiedad; asignaciones de sede solo habilitan Técnico
+  o Administrador del mismo rol. El avance por evento se guarda con lease y cursor
+  en la tabla DynamoDB existente, para retomar reintentos sin repetir el prefijo.
+  el filtro servidor usa el `sub` autenticado. El navegador solo selecciona
+  eventId, servicioId, versión y estado, reconecta/renueva sesión y reconsulta
+  permisos. La autorización refleja la lectura realizada, sin cancelar una
+  publicación ya iniciada ante una revocación concurrente.
+- Definir `sms_relevant_states` con estados aprobados: vacío no envía SMS.
+  SNS usa PhoneNumber real; `sns:Publish` necesita Resource `*` para SMS directo.
+  Completar sandbox/cuota/origen SMS y verificación administrativa del teléfono.
+  SNS no tiene reintentos de SDK. Las reservas PUBLICANDO/REVISION no vencen ni
+  se reenvían automáticamente, incluso ante timeout o fallo posterior a Publish.
+  En `replay_dlq.py`, `--sms-resolution close|retry --review-id <referencia>` exige
+  selección y ejecución explícitas: cierra sin afirmar entrega o autoriza un único
+  nuevo intento tras revisar la aceptación de SNS. No se garantiza exactamente una entrega.
+- Definir `backup_configuration` (cron UTC, retenciones y ventanas); null deja
+  Backup desactivado hasta esa decisión. Incluye RDS y S3 versionado/EventBridge.
+  Crear primero el destino mediante el root separado `terraform/backup-destination`.
+  `backup_copy` requiere los ARN reales, cuentas distintas de la misma Organizations,
+  habilitación desde la cuenta de administración, SCP/vault/key policies y regiones
+  compatibles. La CMK **actual** de RDS debe ser CUSTOMER y estar compartida;
+  si usa `aws/rds`, hace falta una migración de cifrado/restauración separada.
+  Para una instalación nueva, usar `create_database_storage_kms_key` o
+  `database_storage_kms_key_arn`; la primera incluye políticas de uso/grants para
+  destino al activar `backup_copy`. Las CMK externas requieren compartir su política
+  fuera de este módulo. `organization_id`, confirmaciones y ventanas/retenciones
+  enteras se validan. Nunca se cambia silenciosamente el cifrado de RDS existente:
+  `prevent_destroy` bloquea el reemplazo, así como la destrucción de las claves/vaults.
+- Logs Lambda/API/WAF/CloudFront v2: `log_retention_days = 14`, configurable.
+  Se excluyen cuerpos, JWT, cookies y queries de los logs de aplicación/acceso;
+  WAF sustituye además los fragmentos de Body en RuleMatchDetails.
+  `operational_alarm_actions` conecta acciones aprobadas; vacío deja alarmas
+  sin avisos externos. Importar logs preexistentes y coordinar el ajuste regional
+  compartido de API Gateway antes del despliegue. `api_gateway_logging` no administra
+  el singleton por defecto: los estados consumidores indican `existing_cloudwatch_role_arn`.
+  Solo el estado propietario usa `manage_regional_account = true`. Las direcciones
+  anteriores del ajuste/rol se desvinculan sin destruir; adoptar/importar en ese
+  propietario antes de crear recursos con los mismos nombres.
+- Las reglas heredadas del SG `lambda` se conservan: ninguna Lambda declarada
+  lo consume, pero verificar consumidores externos/aprovisionamiento requiere AWS.
+  Las Lambda privadas declaradas usan RDS Proxy con IAM y TLS verify-full.
+- Pendientes externos DEV/PROD: confirmar estados, cuentas, roles OIDC,
+  secretos, dominio/ACM y datos/asignaciones reales; plan revisado,
+  migraciones, drenaje de colas antiguas, pruebas de restauración y pruebas reales
+  de login, WSS, CORS, fallos y SMS. Nada de esto se acredita con validate local.
+  La transición requiere desplegar primero código/permisos/checkpoints y cambiar
+  Scheduler/destinos; drenar/revisar las colas antiguas antes de retirar su mapping
+  y el trabajador/roles anteriores. Reconciliar reservas SMS heredadas inciertas y
+  retirar su TTL antes del corte; no reenviarlas ni borrarlas para desbloquearlo.
 
 ### Cognito y sedes
 
@@ -46,7 +236,7 @@ histórico incompleto. La regularización requiere intervención administrativa.
 
 ### Módulo y flujos
 
-`lambda/shared/servitech_authz.py` se empaqueta en las cinco Lambda. Lee solo
+`lambda/shared/servitech_authz.py` se empaqueta con las Lambda. Lee solo
 `requestContext.authorizer.claims`, conserva `sub` y admite grupos como CSV o
 lista de strings exactos. Rechaza `Tecnico`, grupos desconocidos y cadenas con
 comillas/corchetes. El [ejemplo REST de AWS](https://aws.amazon.com/blogs/mobile/new-real-time-multi-group-app-with-aws-amplify-graphql-build-a-twitter-community-clone/)
@@ -69,7 +259,7 @@ estado + historial + outbox. Recomprueba el filtro en el UPDATE y consulta al
 propietario en Cognito mediante el endpoint privado existente: `ListUsers`
 resuelve el username y `AdminGetUser` valida sub, cuenta habilitada, teléfono
 E.164 y `phone_number_verified=true`. Una comprobación fallida revierte todo;
-solo se publica después del commit. No se modifica el despacho del outbox.
+solo se publica después del commit. Lambda 4 también despacha el outbox pendiente.
 El endpoint/IAM siguen limitados al rol Lambda 4, pool y operaciones de lectura.
 
 `GestionarEvidencias` invoca sincrónicamente a `ConsultarServicio` con IAM limitado
@@ -102,7 +292,7 @@ Validación local: `python -B -m unittest discover -s tests -v`, pruebas SQL
 explícitas en `tests/integration/check_authz_postgres.py`, empaquetado mediante
 `scripts/build_lambdas.ps1` o `scripts/build_lambdas_ci.sh`, `terraform fmt -check`,
 `terraform validate` y `git diff --check`. Ambos empaquetadores incluyen el módulo
-en la raíz de los cinco ZIP y limpian solo sus directorios temporales.
+en la raíz de los siete ZIP y limpian solo sus directorios temporales.
 No ejecutar ambos simultáneamente. ZIP, results.xml e informes no se incluyen en Git.
 
 El portal inicia sesión por SRP, admite contraseña temporal y TOTP ya enrolado,
@@ -125,8 +315,8 @@ WAF protege CloudFront (`CLOUDFRONT`, `us-east-1`) y la API (`REGIONAL`, stage
 política base es una decisión técnica, no una lista de reglas del diagrama.
 El grupo bloquea cuerpos mayores de 8 KiB; las evidencias siguen subiendo
 directamente a S3. Validar tráfico legítimo antes de producción. Se habilitan
-métricas sin muestrear solicitudes con JWT; los logs y alarmas se coordinarán
-con Jhonatan, manteniendo la retención acordada de 14 días cuando se incorporen.
+métricas sin muestrear solicitudes con JWT, logs protegidos y alarmas operativas
+con retención configurable de 14 días.
 
 Pendientes de despliegue: aplicar las migraciones con autorización; cargar sedes,
 usuarios y asignaciones reales; definir dominio/zona si se requieren; comprobar
@@ -134,8 +324,7 @@ login, región, permisos AWS, conectividad, CORS y eventos reales.
 El flujo real de verificación telefónica/SMS sigue pendiente; no se simula.
 Las protecciones `prevent_destroy` y `deletion_protection=ACTIVE` bloquean
 `destroy-dev.yml`: el procedimiento controlado de DEV se resolverá por separado.
-El requisito de logs sigue siendo 14 días; las retenciones heredadas de 7 días
-y el resto del monitoreo se coordinan con Jhonatan. No se modifica ese trabajo.
+Las retenciones heredadas se unifican en `log_retention_days` (14 días).
 
 ## Arquitectura
 
@@ -146,7 +335,7 @@ Navegador ──HTTPS──> CloudFront ──> S3 privado (HTML, CSS y JavaScri
                     ├── POST /servicios ──> Lambda RegistrarServicio ──> PostgreSQL
                     └── GET /servicios/{id} ──> Lambda ConsultarServicio ──> PostgreSQL
                                                 │
-                                                └── CloudWatch Logs (7 días)
+                                                └── CloudWatch Logs (14 días)
 ```
 
 El esquema anterior resume el MVP inicial. Ahora el navegador llama a `/api/*`
@@ -193,9 +382,9 @@ aws sso login --profile servitech
 aws sts get-caller-identity --profile servitech --query Account --output text
 ```
 
-La cuenta debe ser `694188424284`. IAM Identity Center utiliza `us-east-2` para
-SSO; la región principal acordada y predeterminada del código es `us-east-2`.
-Esto no confirma la región efectiva de los recursos desplegados.
+Confirmar el ID real contra `AWS_ACCOUNT_ID` de la cuenta principal. La sesión
+de Backup debe ser distinta. La región predeterminada del código es `us-east-2`;
+esto no confirma la región efectiva de los recursos desplegados.
 
 ## Preparación y validación
 
@@ -206,7 +395,7 @@ existente, desde la raíz del repositorio:
 .\scripts\build_lambdas.ps1
 ```
 
-El script empaqueta las dependencias Linux de Python 3.12 para ambas funciones.
+El script empaqueta las dependencias Linux de Python 3.12 para las siete funciones.
 Los ZIP de `build/` son artefactos locales ignorados por Git. No usar archivos
 vacíos ni cambiar `lambdas.tf` para ocultar el error de validación.
 
@@ -214,13 +403,19 @@ Después, entrar en la carpeta de Terraform:
 
 ```powershell
 Set-Location .\terraform
-terraform init -reconfigure
+terraform init -reconfigure -backend-config="bucket=$env:TF_STATE_BUCKET" -backend-config="region=$env:AWS_REGION"
 terraform workspace select dev
 terraform workspace show
 ```
 
-Utilizar el backend S3 compartido ya definido en `backend.tf` y el workspace
-existente `dev`. No crear otro backend, workspace ni estado local.
+Solo tras reconciliar el inventario histórico: utilizar el backend S3 definido
+y el workspace existente `dev` (o `prod`, con su preset). No inicializar sobre
+estados desconocidos ni crear un workspace vacío para resolver un error.
+Configurar las entradas privadas fuera de Git: cuenta, secreto y opciones
+reales en un archivo privado (incluido el objeto completo `api_gateway_logging`,
+con `manage_regional_account=true` solo para DEV). Aplicar primero el preset
+del ambiente y después ese archivo, igual que en Actions; sus valores deben
+coincidir con los del Environment. No guardar el archivo privado en Git.
 
 Formatear únicamente los archivos Terraform de esta responsabilidad y comprobar
 el formato del conjunto sin modificar archivos de otros integrantes:
@@ -229,7 +424,7 @@ el formato del conjunto sin modificar archivos de otros integrantes:
 terraform fmt monitoring.tf outputs.tf
 terraform fmt -check
 terraform validate
-terraform plan -input=false
+terraform plan -input=false -var-file=environments/dev.tfvars -var-file=$env:TF_CONFIG_FILE
 ```
 
 Revisar el plan completo: el estado remoto es compartido y el plan puede incluir
@@ -305,7 +500,9 @@ Las dos Lambda del MVP conservan su ruta directa durante la transición.
    de clave para el rol del proxy.
 2. Con el código actual, los paquetes Lambda y el backend y workspace
    previstos, preparar un primer plan manual de arranque limitado a RDS y
-   sus dependencias con `terraform plan -input=false -target=aws_db_instance.postgres`.
+   sus dependencias con `terraform plan -input=false -target=aws_db_instance.postgres
+   -var-file=environments/dev.tfvars -var-file=$env:TF_CONFIG_FILE` (usar
+   `prod.tfvars` para PROD y conservar ambos archivos para el plan completo).
    Usar ese alcance solo para este arranque excepcional. Revisar y autorizar
    el plan antes de ejecutarlo. Esperar a que la instancia privada Multi-AZ
    esté disponible y conservar el mismo estado para el plan completo.
@@ -320,19 +517,18 @@ Las dos Lambda del MVP conservan su ruta directa durante la transición.
    `postgres`. Tras un despliegue autorizado, verificar la salud del
    destino y probar una conexión IAM con verificación TLS.
 
-`database_app_secret_arn` es una variable obligatoria. Los workflows
-`deploy-dev.yml` y `destroy-dev.yml` actualmente solo inyectan la región como
-variable de Terraform. Cuando ejecuten la configuración de esta fase, sus
-planes con `-input=false` fallarán hasta que el entorno de ambos jobs reciba
-`TF_VAR_database_app_secret_arn` con el ARN real. Para una actualización
-posterior de CI, configurar el ARN como variable del entorno de GitHub
-`dev` y mapearla al mismo `TF_VAR_` en ambos jobs. Mapear el ARN KMS cuando
-corresponda y conservar el secreto y su configuración hasta que se retire
-el proxy. El primer arranque requiere la pausa manual del paso 3 antes de
-habilitar el despliegue automático. `terraform validate` comprueba la
-configuración sin exigir el valor de la variable. Confirmar el workspace
-efectivo antes de operar, porque los workflows declaran `default` y la
-guía histórica del MVP usa `dev`.
+Cada ambiente requiere su propio secreto, con nombre `servitech-dev-…` o
+`servitech-prod-…` (también se admite `/` tras el prefijo), de su cuenta/región.
+Si el secreto histórico no cumple esa separación, conservarlo y preparar uno
+independiente sin borrar el anterior. Registrar su ARN en el Environment y
+mantener su contraseña sincronizada administrativamente con `servitech_app`.
+Aplicar las migraciones SQL existentes en orden, incluyendo sedes/asignaciones,
+desde la ruta privada administrativa; no se ejecutan en Actions. Tras crear el
+pool Cognito de cada ambiente, crear usuarios, verificar atributos/teléfonos y
+asignar grupos y sedes con los `sub` de ese pool (no copiar identidades de DEV
+a PROD). Completar el arranque PostgreSQL y la revisión de estados antes de
+marcar `DEPLOYMENT_READY=true`; la carga de usuarios/datos y las pruebas reales
+siguen siendo pasos administrativos para habilitar el servicio.
 
 El pool empieza con un máximo del 80 % de `max_connections` para dejar margen
 al acceso directo del MVP y a la administración. Mantiene hasta un 40 % de
@@ -456,18 +652,22 @@ describe sin asignarle un nombre de campo.
 | `version` | `version` | Entero |
 | `telefonoVerificado` | `telefono_verificado_e164` | Cadena E.164 |
 
-Plantilla JSON del detalle de `EstadoActualizado`. Los marcadores deben
+Contrato implementado: source `servitech.servicios`, detail-type
+`ServicioEstadoActualizado`. El detalle usa las claves snake_case persistidas;
+Lambda 6 las transforma al esquema camelCase de AppSync.
+
+Plantilla JSON del detalle: Los marcadores deben
 reemplazarse por valores de la fila persistida. Los dos marcadores numéricos
 se sustituyen por enteros JSON.
 
 ```json
 {
-  "eventId": "<UUID registrado>",
-  "servicioId": "<ID entero del servicio>",
-  "clienteSub": "<sub del cliente>",
+  "event_id": "<UUID registrado>",
+  "servicio_id": "<ID entero del servicio>",
+  "cliente_sub": "<sub del cliente>",
   "estado": "<estado registrado>",
   "version": "<versión entera registrada>",
-  "telefonoVerificado": "<teléfono realmente verificado en E.164>"
+  "telefono_verificado_e164": "<teléfono realmente verificado en E.164>"
 }
 ```
 
@@ -543,59 +743,17 @@ RETURNING o.*;
 
 ## Prueba de registro y consulta
 
-Cada ejecución del script crea un registro real de prueba. Desde la raíz:
+`scripts/test_mvp.ps1` requiere `ApiUrl` HTTPS con el stage, `CognitoIdToken`
+como SecureString (obtenido por login Cognito/SRP), y datos reales autorizados:
+`Cliente`, `SedeId`, `Equipo`, `Descripcion`, `NumeroSerie`, `FechaRecepcion`
+(DateTimeOffset). No obtiene estado remoto ni imprime token o datos personales.
+El usuario necesita el grupo Cliente y la sede debe estar activa.
 
-```powershell
-.\scripts\test_mvp.ps1
-```
-
-El script obtiene `api_url` del estado existente en `terraform/`. También acepta
-la URL real, incluido el stage, como parámetro:
-
-```powershell
-$apiUrl = terraform -chdir=terraform output -raw api_url
-if ($LASTEXITCODE -ne 0) { throw 'No se pudo obtener api_url.' }
-.\scripts\test_mvp.ps1 -ApiUrl $apiUrl
-```
-
-Si Windows bloquea los archivos `.ps1`, se puede habilitar su ejecución solamente
-para este proceso, sin cambiar la política persistente del equipo:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_mvp.ps1
-```
-
-Realiza `POST /servicios` con este contenido y exige HTTP 201:
-
-```json
-{
-  "cliente": "Juan Perez",
-  "equipo": "Laptop",
-  "descripcion": "No enciende"
-}
-```
-
-Lee el `id` real del JSON devuelto y llama a `GET /servicios/{id}`. Exige HTTP
-200 y compara el ID y los tres campos con los datos enviados. Muestra el registro
-recuperado. Un timeout de POST puede ocurrir después de guardar: comprobar lo
-sucedido antes de repetir la prueba para evitar duplicados.
-
-También comprueba estos casos:
-
-| Caso | Solicitud | HTTP esperado |
-| --- | --- | --- |
-| POST válido | Los tres campos de texto no vacíos | 201 |
-| POST inválido | `{}` | 400 |
-| GET existente | ID devuelto por el POST | 200 |
-| GET inexistente | ID positivo que no exista en la base | 404 |
-
-Para el último caso, el script usa `2147483647` por defecto. Si ese ID existe,
-elegir otro ID positivo confirmado como inexistente mediante el parámetro
-`-MissingServiceId`. El script falla si recibe 200 y no declara ese caso aprobado.
-
-La prueba HTTP verifica el comportamiento de la API. Para acreditar persistencia,
-revisar junto al responsable de PostgreSQL el registro del ID creado en la tabla
-`servicios`; las Lambdas integradas ejecutan INSERT/SELECT reales.
+Cada ejecucion crea un registro real. Comprueba 201/200/400/404, el ID y los
+campos enviados. `MissingServiceId` debe ser un ID confirmado como inexistente.
+No ejecutar contra PROD con datos ficticios. Un timeout puede ocurrir despues
+del COMMIT: comprobar el ID antes de repetir una escritura. La persistencia,
+CORS y permisos reales deben verificarse en el despliegue coordinado.
 
 ## Prueba desde navegador y CORS
 
@@ -651,19 +809,16 @@ Un `terraform apply` exitoso por sí solo no completa el MVP.
 
 ## Retirada coordinada
 
-**`terraform destroy` requiere aprobación explícita y coordinación de todo el
-equipo:** elimina infraestructura del workspace compartido. No ejecutarlo para
-limpiar solamente el trabajo individual. Antes, revisar la cuenta, el workspace,
-el alcance del plan y la conservación de los datos de PostgreSQL.
-
-Desde `terraform/`, únicamente cuando el equipo lo autorice:
-
-```powershell
-terraform workspace show
-terraform plan -destroy
-terraform destroy
-```
-
-La configuración actual exige una instantánea final de PostgreSQL y el bucket
-del frontend contiene objetos; revisar con sus responsables cualquier impedimento
-de retirada, sin cambiar infraestructura ajena ni borrar recursos manualmente.
+`destroy-dev.yml` solo informa; no tiene AWS, OIDC ni comandos de destrucción.
+No hay destrucción automática de PROD. Para retirar DEV, aprobar primero
+snapshots/exportaciones, restauración verificada, retención de buckets/colas y
+secretos, y desvinculación de integraciones. Conservar el rol/ajuste regional
+de API Gateway que usa PROD: transferir su propiedad a un estado administrado
+antes de retirar el propietario DEV, conservando el estado anterior respaldado.
+RDS y Cognito mantienen `prevent_destroy = true` literal, Cognito mantiene
+`deletion_protection = ACTIVE` y RDS exige snapshot final. Un operador debe
+preparar un cambio separado, revisado y expresamente autorizado para retirar
+esas protecciones solo de DEV y revisar un plan de retirada específico; nunca
+usar condiciones/variables en `prevent_destroy` ni desactivar protecciones
+automáticamente. Conservar también el procedimiento de transición de colas
+antiguas antes de retirar sus recursos.

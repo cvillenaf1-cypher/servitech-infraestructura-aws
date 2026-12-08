@@ -192,13 +192,14 @@ resource "aws_iam_role_policy" "lambda4_proxy_connect" {
 
 # Lambda 4: ActualizarEstado
 resource "aws_lambda_function" "actualizar_estado" {
-  function_name = "${local.name_prefix}-actualizar-estado"
-  role          = aws_iam_role.lambda4_exec.arn
-  runtime       = "python3.12"
-  architectures = ["x86_64"]
-  handler       = "lambda_function.lambda_handler"
-  memory_size   = 256
-  timeout       = 15
+  function_name                  = "${local.name_prefix}-actualizar-estado"
+  role                           = aws_iam_role.lambda4_exec.arn
+  runtime                        = "python3.12"
+  architectures                  = ["x86_64"]
+  handler                        = "lambda_function.lambda_handler"
+  memory_size                    = 256
+  timeout                        = 60
+  reserved_concurrent_executions = var.lambda4_reserved_concurrency
 
   filename         = "${path.module}/../build/actualizar_estado.zip"
   source_code_hash = filebase64sha256("${path.module}/../build/actualizar_estado.zip")

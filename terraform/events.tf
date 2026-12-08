@@ -39,53 +39,49 @@ resource "aws_sqs_queue" "notificaciones_dlq" {
   sqs_managed_sse_enabled   = true
 }
 
-# Cola principal de notificaciones
-resource "aws_sqs_queue" "notificaciones" {
-  name                       = "${local.name_prefix}-notificaciones"
-  visibility_timeout_seconds = 180
-  message_retention_seconds  = 345600
-  sqs_managed_sse_enabled    = true
-
-  redrive_policy = jsonencode({
-    deadLetterTargetArn = aws_sqs_queue.notificaciones_dlq.arn
-    maxReceiveCount     = 5
-  })
+# Las colas anteriores se conservan fuera del estado para revisar/drenar
+# mensajes existentes antes de eliminarlas manualmente en la fase de despliegue.
+removed {
+  from = aws_sqs_queue.notificaciones
+  lifecycle { destroy = false }
+}
+removed {
+  from = aws_sqs_queue.tiempo_real_dlq
+  lifecycle { destroy = false }
 }
 
-# Permitir que EventBridge envíe mensajes a SQS
-resource "aws_sqs_queue_policy" "notificaciones_eventbridge" {
-  queue_url = aws_sqs_queue.notificaciones.id
-
+resource "aws_sqs_queue_policy" "errores_eventbridge" {
+  queue_url = aws_sqs_queue.notificaciones_dlq.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Sid    = "AllowEventBridge"
-      Effect = "Allow"
-
-      Principal = {
-        Service = "events.amazonaws.com"
-      }
-
-      Action   = "sqs:SendMessage"
-      Resource = aws_sqs_queue.notificaciones.arn
-
+      Effect = "Allow", Principal = { Service = "events.amazonaws.com" }
+      Action = "sqs:SendMessage", Resource = aws_sqs_queue.notificaciones_dlq.arn
       Condition = {
-        ArnEquals = {
-          "aws:SourceArn" = aws_cloudwatch_event_rule.servicio_notificacion.arn
-        }
+        ArnEquals    = { "aws:SourceArn" = [aws_cloudwatch_event_rule.servicio_notificacion.arn, aws_cloudwatch_event_rule.servicio_tiempo_real.arn] }
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
       }
     }]
   })
 }
 
-# Conectar la regla de notificaciones con SQS
-resource "aws_cloudwatch_event_target" "notificaciones_sqs" {
+resource "aws_cloudwatch_event_target" "notificaciones_lambda" {
   rule           = aws_cloudwatch_event_rule.servicio_notificacion.name
   event_bus_name = aws_cloudwatch_event_bus.servitech_servicios.name
-  target_id      = "EnviarNotificacionSQS"
-  arn            = aws_sqs_queue.notificaciones.arn
+  target_id      = "EnviarNotificacion"
+  arn            = aws_lambda_function.enviar_notificacion.arn
+  retry_policy {
+    maximum_event_age_in_seconds = 3600
+    maximum_retry_attempts       = 10
+  }
+  dead_letter_config { arn = aws_sqs_queue.notificaciones_dlq.arn }
+  depends_on = [aws_lambda_permission.eventbridge_notificacion, aws_sqs_queue_policy.errores_eventbridge]
+}
 
-  depends_on = [
-    aws_sqs_queue_policy.notificaciones_eventbridge
-  ]
+resource "aws_lambda_permission" "eventbridge_notificacion" {
+  statement_id  = "AllowEventBridgeNotificacion"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.enviar_notificacion.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.servicio_notificacion.arn
 }
