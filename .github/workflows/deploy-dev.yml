@@ -62,10 +62,12 @@ jobs:
       - name: Preparar rutas temporales privadas
         shell: bash
         run: |
-          echo "TF_PLAN_FILE=$RUNNER_TEMP/servitech.tfplan" >> "$GITHUB_ENV"
-          echo "TF_PLAN_JSON=$RUNNER_TEMP/servitech-plan.json" >> "$GITHUB_ENV"
-          echo "TF_CONFIG_FILE=$RUNNER_TEMP/servitech.tfvars.json" >> "$GITHUB_ENV"
-          echo "TF_PRIVATE_LOG=$RUNNER_TEMP/servitech-terraform.log" >> "$GITHUB_ENV"
+          {
+            echo "TF_PLAN_FILE=$RUNNER_TEMP/servitech.tfplan"
+            echo "TF_PLAN_JSON=$RUNNER_TEMP/servitech-plan.json"
+            echo "TF_CONFIG_FILE=$RUNNER_TEMP/servitech.tfvars.json"
+            echo "TF_PRIVATE_LOG=$RUNNER_TEMP/servitech-terraform.log"
+          } >> "$GITHUB_ENV"
       - name: Comprobar rama, revision y preparacion administrativa
         run: python scripts/terraform_release.py prepare
       - name: Construir siete paquetes Lambda
