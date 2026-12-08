@@ -1,3 +1,13 @@
+variable "primary_account_id" {
+  description = "ID real de la misma cuenta principal para DEV y PROD; nunca la cuenta de Backup."
+  type        = string
+  nullable    = false
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.primary_account_id))
+    error_message = "Indica los doce dígitos de la cuenta principal."
+  }
+}
+
 variable "aws_region" {
   description = "Region principal donde se desplegara ServiTech"
   type        = string
@@ -8,8 +18,8 @@ variable "api_stage_name" {
   type    = string
   default = "dev"
   validation {
-    condition     = contains(["dev", "prod"], var.api_stage_name)
-    error_message = "El stage debe ser dev o prod."
+    condition     = contains(["dev", "prod"], var.api_stage_name) && var.api_stage_name == terraform.workspace
+    error_message = "El stage debe coincidir con el workspace dev o prod. default está bloqueado."
   }
 }
 
@@ -31,6 +41,10 @@ variable "api_gateway_logging" {
   })
   default  = {}
   nullable = false
+  validation {
+    condition     = var.api_gateway_logging.manage_regional_account == (terraform.workspace == "dev")
+    error_message = "DEV es el único estado propietario de los logs regionales de API Gateway; PROD debe reutilizar su rol."
+  }
   validation {
     condition     = var.api_gateway_logging.existing_cloudwatch_role_arn == null || can(regex("^arn:[^:]+:iam::[0-9]{12}:role/.+$", var.api_gateway_logging.existing_cloudwatch_role_arn))
     error_message = "Indica el ARN real del rol regional existente, o null para que el propietario único lo cree."
@@ -145,6 +159,10 @@ variable "project_name" {
   description = "Nombre del proyecto"
   type        = string
   default     = "servitech"
+  validation {
+    condition     = var.project_name == "servitech"
+    error_message = "Los prefijos acordados son servitech-dev y servitech-prod."
+  }
 }
 
 variable "database_app_secret_arn" {
@@ -155,6 +173,10 @@ variable "database_app_secret_arn" {
   validation {
     condition     = can(regex("^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:[^:]+-[A-Za-z0-9]{6}$", var.database_app_secret_arn))
     error_message = "Indica el ARN completo del secreto, incluido el sufijo de Secrets Manager."
+  }
+  validation {
+    condition     = can(regex("^arn:[^:]+:secretsmanager:${var.aws_region}:${var.primary_account_id}:secret:servitech-${terraform.workspace}[-/].+-[A-Za-z0-9]{6}$", var.database_app_secret_arn))
+    error_message = "El secreto debe ser independiente por ambiente: misma cuenta/región y nombre servitech-dev-… o servitech-prod-… (también se admite /)."
   }
 }
 

@@ -1,66 +1,18 @@
-name: ServiTech Destroy Dev
+name: ServiTech Retirada DEV (solo instrucciones)
 
 on:
   workflow_dispatch:
-    inputs:
-      confirm:
-        description: "Escribe DESTROY para confirmar"
-        required: true
-        type: string
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  destroy-dev:
-    name: Destruir ServiTech en dev
-    if: ${{ inputs.confirm == 'DESTROY' }}
+  retirement:
+    if: github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
-    environment: dev
-
-    env:
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
-      TF_VAR_aws_region: ${{ secrets.AWS_REGION }}
-      TF_WORKSPACE: default
-
     steps:
-      - name: Checkout del repositorio
-        uses: actions/checkout@v7
-
-      - name: Configurar Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Construir paquetes Lambda
-        shell: bash
-        run: bash scripts/build_lambdas_ci.sh
-
-      - name: Configurar Terraform
-        uses: hashicorp/setup-terraform@v4
-
-      - name: Autenticarse en AWS mediante OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Verificar identidad AWS
-        run: aws sts get-caller-identity
-
-      - name: Inicializar Terraform
-        working-directory: terraform
+      - name: Informar del procedimiento administrativo
         run: |
-          terraform init -input=false \
-            -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="region=$AWS_REGION"
-
-      - name: Planificar destrucción
-        working-directory: terraform
-        run: terraform plan -destroy -input=false -out=destroy.tfplan
-
-      - name: Destruir infraestructura
-        working-directory: terraform
-        run: terraform apply -input=false -auto-approve destroy.tfplan
+          echo 'Retirada automatica deshabilitada. Consultar README: Retirada coordinada.'
+          echo 'Conservar snapshots, datos, secretos y el rol regional utilizado por PROD.'
+          echo 'RDS y Cognito mantienen prevent_destroy literal; no se modifica ninguna proteccion.'

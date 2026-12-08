@@ -10,8 +10,9 @@ terraform {
 }
 
 provider "aws" {
-  region  = var.aws_region
-  profile = var.aws_profile
+  region              = var.aws_region
+  profile             = var.aws_profile
+  allowed_account_ids = [var.primary_account_id]
 
   default_tags {
     tags = {
@@ -24,9 +25,10 @@ provider "aws" {
 
 # CloudFront exige que su certificado ACM esté en us-east-1.
 provider "aws" {
-  alias   = "us_east_1"
-  region  = "us-east-1"
-  profile = var.aws_profile
+  alias               = "us_east_1"
+  region              = "us-east-1"
+  profile             = var.aws_profile
+  allowed_account_ids = [var.primary_account_id]
 
   default_tags {
     tags = {

@@ -1,6 +1,12 @@
 # Root independiente: ejecutar posteriormente con credenciales de la cuenta de respaldo.
 terraform {
-  required_version = ">= 1.7.0"
+  required_version = ">= 1.10.0"
+  backend "s3" {
+    key                  = "servitech/backup/terraform.tfstate"
+    workspace_key_prefix = "env:"
+    encrypt              = true
+    use_lockfile         = true
+  }
   required_providers {
     aws = { source = "hashicorp/aws", version = ">= 6.70.0, < 7.0.0" }
   }
@@ -71,6 +77,10 @@ resource "aws_backup_vault" "destination" {
   force_destroy = false
   lifecycle {
     prevent_destroy = true
+    precondition {
+      condition     = terraform.workspace == "prod"
+      error_message = "El destino de Backup usa exclusivamente el workspace prod y credenciales/estado de la segunda cuenta."
+    }
     precondition {
       condition     = var.source_account_id != var.destination_account_id && can(regex("^o-[a-z0-9]+$", var.organization_id)) && can(regex("^arn:${data.aws_partition.current.partition}:iam::${var.source_account_id}:role/[A-Za-z0-9_+=,.@/-]+$", var.source_backup_role_arn))
       error_message = "Indica cuentas distintas, Organization ID y rol de Backup de la cuenta de origen."
