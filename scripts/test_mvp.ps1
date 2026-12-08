@@ -1,7 +1,14 @@
 # Cada ejecucion crea un registro real. Compatible con Windows PowerShell 5.1 y PowerShell 7.
 [CmdletBinding()]
 param(
-    [string]$ApiUrl,
+    [Parameter(Mandatory = $true)][string]$ApiUrl,
+    [Parameter(Mandatory = $true)][SecureString]$CognitoIdToken,
+    [Parameter(Mandatory = $true)][string]$Cliente,
+    [Parameter(Mandatory = $true)][string]$SedeId,
+    [Parameter(Mandatory = $true)][string]$Equipo,
+    [Parameter(Mandatory = $true)][string]$Descripcion,
+    [Parameter(Mandatory = $true)][string]$NumeroSerie,
+    [Parameter(Mandatory = $true)][DateTimeOffset]$FechaRecepcion,
 
     [ValidateRange(1, 2147483647)]
     [int]$MissingServiceId = 2147483647
@@ -23,7 +30,7 @@ function Invoke-MvpRequest {
         UseBasicParsing = $true
         TimeoutSec      = 30
         ErrorAction     = 'Stop'
-        Headers         = @{ Accept = 'application/json' }
+        Headers         = @{ Accept = 'application/json'; Authorization = $script:idToken }
     }
     if ($PSBoundParameters.ContainsKey('Body')) {
         $request.ContentType = 'application/json; charset=utf-8'
@@ -59,25 +66,12 @@ function Invoke-MvpRequest {
 }
 
 try {
-    if ([string]::IsNullOrWhiteSpace($ApiUrl)) {
-        if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
-            throw 'Terraform no esta disponible. Instala Terraform o proporciona -ApiUrl con la URL real de API Gateway, incluido /dev.'
-        }
-        $terraformDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'terraform'
-        try {
-            $workspace = & terraform "-chdir=$terraformDirectory" workspace show 2>$null
-            if ($LASTEXITCODE -ne 0 -or "$workspace".Trim() -ne 'dev') {
-                throw 'Workspace no disponible o distinto de dev.'
-            }
-            $ApiUrl = & terraform "-chdir=$terraformDirectory" output -raw api_url 2>$null
-        }
-        catch {
-            throw 'No se pudo leer api_url del workspace dev. Revisa el acceso AWS y el estado compartido, o proporciona -ApiUrl con la URL real.'
-        }
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ApiUrl)) {
-            throw 'No se pudo obtener api_url del estado compartido. Revisa el acceso AWS y el workspace dev, o proporciona -ApiUrl. El output debe existir tras el despliegue coordinado.'
-        }
-    }
+    # ID token obtenido por login Cognito/SRP del App Client configurado.
+    # No leer estado remoto ni registrar credenciales. El rol debe incluir Cliente.
+    $tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($CognitoIdToken)
+    try { $script:idToken = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer) }
+    if ([string]::IsNullOrWhiteSpace($script:idToken)) { throw 'Se requiere ID token Cognito.' }
 
     $parsedUrl = $null
     if (-not [uri]::TryCreate($ApiUrl.Trim(), [UriKind]::Absolute, [ref]$parsedUrl) -or
@@ -88,9 +82,12 @@ try {
     $script:apiBase = $parsedUrl.AbsoluteUri.TrimEnd('/')
 
     $expected = @{
-        cliente     = 'Juan Perez'
-        equipo      = 'Laptop'
-        descripcion = 'No enciende'
+        cliente = $Cliente
+        sede_id = $SedeId
+        equipo = $Equipo
+        descripcion = $Descripcion
+        numero_serie = $NumeroSerie.Trim()
+        fecha_recepcion = $FechaRecepcion.ToString('o')
     }
 
     Write-Host 'La prueba creara un servicio real en PostgreSQL.'
@@ -106,12 +103,17 @@ try {
     if (-not [int]::TryParse([string]$service.id, [ref]$queriedId) -or $queriedId -ne $serviceId) {
         throw 'El ID consultado no coincide con el ID devuelto por POST.'
     }
-    foreach ($field in @('cliente', 'equipo', 'descripcion')) {
+    foreach ($field in @('cliente', 'equipo', 'descripcion', 'numero_serie', 'sede_id')) {
         if ($service.$field -isnot [string] -or $service.$field -cne $expected[$field]) {
             throw "El campo '$field' consultado no coincide con el enviado."
         }
     }
-    Write-Output ($service | ConvertTo-Json -Depth 5)
+    $receivedAt = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParse([string]$service.fecha_recepcion, [ref]$receivedAt) -or
+        $receivedAt.ToUnixTimeMilliseconds() -ne $FechaRecepcion.ToUnixTimeMilliseconds()) {
+        throw 'La fecha de recepcion consultada no coincide con el instante enviado.'
+    }
+    # No imprimir los datos personales de la respuesta.
 
     Invoke-MvpRequest -Method POST -Path '/servicios' -ExpectedStatus 400 -Body '{}'
     Invoke-MvpRequest -Method GET -Path "/servicios/$MissingServiceId" -ExpectedStatus 404
@@ -121,4 +123,8 @@ try {
 }
 catch {
     throw "Prueba MVP fallida: $($_.Exception.Message)"
+}
+
+finally {
+    $script:idToken = $null
 }

@@ -6,22 +6,26 @@
 locals {
   lambdas_eventos = {
     notificaciones = aws_lambda_function.enviar_notificacion.function_name
+    registro       = aws_lambda_function.registrar_servicio.function_name
+    consulta       = aws_lambda_function.consultar_servicio.function_name
     tiempo_real    = aws_lambda_function.publicar_tiempo_real.function_name
-    outbox         = aws_lambda_function.reintentar_outbox.function_name
+    diagnostico    = aws_lambda_function.actualizar_diagnostico.function_name
+    estado         = aws_lambda_function.actualizar_estado.function_name
+    evidencias     = aws_lambda_function.gestionar_evidencias.function_name
   }
 
   colas_fallidas = {
     notificaciones = aws_sqs_queue.notificaciones_dlq.name
-    tiempo_real    = aws_sqs_queue.tiempo_real_dlq.name
+
   }
 }
 
 # Logs de las tres Lambda con retencion de 14 dias
 resource "aws_cloudwatch_log_group" "lambdas_eventos" {
-  for_each = local.lambdas_eventos
+  for_each = { for key, value in local.lambdas_eventos : key => value if !contains(["registro", "consulta"], key) }
 
   name              = "/aws/lambda/${each.value}"
-  retention_in_days = 14
+  retention_in_days = var.log_retention_days
 }
 
 # Detectar errores de ejecucion en las Lambda
@@ -38,6 +42,7 @@ resource "aws_cloudwatch_metric_alarm" "errores_lambdas" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.operational_alarm_actions
 
   dimensions = {
     FunctionName = each.value
@@ -58,6 +63,7 @@ resource "aws_cloudwatch_metric_alarm" "mensajes_dlq" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.operational_alarm_actions
 
   dimensions = {
     QueueName = each.value
@@ -67,9 +73,9 @@ resource "aws_cloudwatch_metric_alarm" "mensajes_dlq" {
 # Contar reintentos fallidos del outbox en los logs
 resource "aws_cloudwatch_log_metric_filter" "outbox_reintentos" {
   name           = "${local.name_prefix}-outbox-reintentos"
-  log_group_name = aws_cloudwatch_log_group.lambdas_eventos["outbox"].name
+  log_group_name = aws_cloudwatch_log_group.lambdas_eventos["estado"].name
 
-  pattern = "\"Evento pendiente de reintento\""
+  pattern = "{ $.outbox_failure = 1 }"
 
   metric_transformation {
     name      = "ReintentosFallidos"
@@ -90,4 +96,5 @@ resource "aws_cloudwatch_metric_alarm" "outbox_reintentos" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.operational_alarm_actions
 }

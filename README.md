@@ -10,7 +10,75 @@ La referencia es exclusivamente la Página 3 del diagrama oficial, junto con
 las contribuciones existentes y el [PR #1 de Checkov](https://github.com/cvillenaf1-cypher/servitech-infraestructura-aws/pull/1).
 No se incorpora el diagrama al repositorio. La región predeterminada es
 `us-east-2`; la región efectiva todavía depende de la configuración de despliegue.
-Se conserva el stage `dev`, el backend y el workspace.
+`api_stage_name` admite `dev` (predeterminado) y `prod`. Backend, workspace,
+workflows y protección de Cognito permanecen sin cambios.
+
+### Integración final y requisitos de despliegue
+
+- Siete Lambda: el trabajador anterior vive ahora en
+  `lambda/shared/outbox_dispatch.py`, dentro de ActualizarEstado. Scheduler
+  usa IAM cada minuto; la entrada interna no se acepta por HTTP. Conserva
+  reservas, `SKIP LOCKED`, reintentos y el UUID original después del COMMIT.
+- EventBridge invoca directamente PublicarTiempoReal y EnviarNotificacion.
+  Una SQS Standard recibe fallos de entrega y destinos Lambda OnFailure.
+  `scripts/replay_dlq.py` inspecciona sin cuerpos/PII; solo reenvía un ID
+  revisado con `--message-id` y `--execute`, sin regenerar el evento.
+  Usa un archivo JSON local con el output `dlq_replay_config` y un operador
+  al que se asocie `dlq_operator_policy_arn`. No hay consumidor automático.
+- Las colas anteriores `notificaciones` y `tiempo_real_dlq` se desvinculan
+  del estado con `destroy = false`: revisar y drenar sus mensajes antes de
+  eliminarlas manualmente. No se borra su contenido durante la transición.
+- AppSync autoriza cada suscripción por servicio mediante ConsultarServicio.
+  Lambda 6 vuelve a leer asignaciones y grupos Cognito al publicar por destinatario;
+  Cliente recibe solo por propiedad; asignaciones de sede solo habilitan Técnico
+  o Administrador del mismo rol. El avance por evento se guarda con lease y cursor
+  en la tabla DynamoDB existente, para retomar reintentos sin repetir el prefijo.
+  el filtro servidor usa el `sub` autenticado. El navegador solo selecciona
+  eventId, servicioId, versión y estado, reconecta/renueva sesión y reconsulta
+  permisos. La autorización refleja la lectura realizada, sin cancelar una
+  publicación ya iniciada ante una revocación concurrente.
+- Definir `sms_relevant_states` con estados aprobados: vacío no envía SMS.
+  SNS usa PhoneNumber real; `sns:Publish` necesita Resource `*` para SMS directo.
+  Completar sandbox/cuota/origen SMS y verificación administrativa del teléfono.
+  SNS no tiene reintentos de SDK. Las reservas PUBLICANDO/REVISION no vencen ni
+  se reenvían automáticamente, incluso ante timeout o fallo posterior a Publish.
+  En `replay_dlq.py`, `--sms-resolution close|retry --review-id <referencia>` exige
+  selección y ejecución explícitas: cierra sin afirmar entrega o autoriza un único
+  nuevo intento tras revisar la aceptación de SNS. No se garantiza exactamente una entrega.
+- Definir `backup_configuration` (cron UTC, retenciones y ventanas); null deja
+  Backup desactivado hasta esa decisión. Incluye RDS y S3 versionado/EventBridge.
+  Crear primero el destino mediante el root separado `terraform/backup-destination`.
+  `backup_copy` requiere los ARN reales, cuentas distintas de la misma Organizations,
+  habilitación desde la cuenta de administración, SCP/vault/key policies y regiones
+  compatibles. La CMK **actual** de RDS debe ser CUSTOMER y estar compartida;
+  si usa `aws/rds`, hace falta una migración de cifrado/restauración separada.
+  Para una instalación nueva, usar `create_database_storage_kms_key` o
+  `database_storage_kms_key_arn`; la primera incluye políticas de uso/grants para
+  destino al activar `backup_copy`. Las CMK externas requieren compartir su política
+  fuera de este módulo. `organization_id`, confirmaciones y ventanas/retenciones
+  enteras se validan. Nunca se cambia silenciosamente el cifrado de RDS existente:
+  `prevent_destroy` bloquea el reemplazo, así como la destrucción de las claves/vaults.
+- Logs Lambda/API/WAF/CloudFront v2: `log_retention_days = 14`, configurable.
+  Se excluyen cuerpos, JWT, cookies y queries de los logs de aplicación/acceso;
+  WAF sustituye además los fragmentos de Body en RuleMatchDetails.
+  `operational_alarm_actions` conecta acciones aprobadas; vacío deja alarmas
+  sin avisos externos. Importar logs preexistentes y coordinar el ajuste regional
+  compartido de API Gateway antes del despliegue. `api_gateway_logging` no administra
+  el singleton por defecto: los estados consumidores indican `existing_cloudwatch_role_arn`.
+  Solo el estado propietario usa `manage_regional_account = true`. Las direcciones
+  anteriores del ajuste/rol se desvinculan sin destruir; adoptar/importar en ese
+  propietario antes de crear recursos con los mismos nombres.
+- Las reglas heredadas del SG `lambda` se conservan: ninguna Lambda declarada
+  lo consume, pero verificar consumidores externos/aprovisionamiento requiere AWS.
+  Las Lambda privadas declaradas usan RDS Proxy con IAM y TLS verify-full.
+- Pendientes DEV/PROD: separación de estado/workspaces y pipeline, configuración
+  de cuentas, secretos, dominio/ACM y datos/asignaciones reales; plan revisado,
+  migraciones, drenaje de colas antiguas, pruebas de restauración y pruebas reales
+  de login, WSS, CORS, fallos y SMS. Nada de esto se acredita con validate local.
+  La transición requiere desplegar primero código/permisos/checkpoints y cambiar
+  Scheduler/destinos; drenar/revisar las colas antiguas antes de retirar su mapping
+  y el trabajador/roles anteriores. Reconciliar reservas SMS heredadas inciertas y
+  retirar su TTL antes del corte; no reenviarlas ni borrarlas para desbloquearlo.
 
 ### Cognito y sedes
 
@@ -46,7 +114,7 @@ histórico incompleto. La regularización requiere intervención administrativa.
 
 ### Módulo y flujos
 
-`lambda/shared/servitech_authz.py` se empaqueta en las cinco Lambda. Lee solo
+`lambda/shared/servitech_authz.py` se empaqueta con las Lambda. Lee solo
 `requestContext.authorizer.claims`, conserva `sub` y admite grupos como CSV o
 lista de strings exactos. Rechaza `Tecnico`, grupos desconocidos y cadenas con
 comillas/corchetes. El [ejemplo REST de AWS](https://aws.amazon.com/blogs/mobile/new-real-time-multi-group-app-with-aws-amplify-graphql-build-a-twitter-community-clone/)
@@ -69,7 +137,7 @@ estado + historial + outbox. Recomprueba el filtro en el UPDATE y consulta al
 propietario en Cognito mediante el endpoint privado existente: `ListUsers`
 resuelve el username y `AdminGetUser` valida sub, cuenta habilitada, teléfono
 E.164 y `phone_number_verified=true`. Una comprobación fallida revierte todo;
-solo se publica después del commit. No se modifica el despacho del outbox.
+solo se publica después del commit. Lambda 4 también despacha el outbox pendiente.
 El endpoint/IAM siguen limitados al rol Lambda 4, pool y operaciones de lectura.
 
 `GestionarEvidencias` invoca sincrónicamente a `ConsultarServicio` con IAM limitado
@@ -102,7 +170,7 @@ Validación local: `python -B -m unittest discover -s tests -v`, pruebas SQL
 explícitas en `tests/integration/check_authz_postgres.py`, empaquetado mediante
 `scripts/build_lambdas.ps1` o `scripts/build_lambdas_ci.sh`, `terraform fmt -check`,
 `terraform validate` y `git diff --check`. Ambos empaquetadores incluyen el módulo
-en la raíz de los cinco ZIP y limpian solo sus directorios temporales.
+en la raíz de los siete ZIP y limpian solo sus directorios temporales.
 No ejecutar ambos simultáneamente. ZIP, results.xml e informes no se incluyen en Git.
 
 El portal inicia sesión por SRP, admite contraseña temporal y TOTP ya enrolado,
@@ -125,8 +193,8 @@ WAF protege CloudFront (`CLOUDFRONT`, `us-east-1`) y la API (`REGIONAL`, stage
 política base es una decisión técnica, no una lista de reglas del diagrama.
 El grupo bloquea cuerpos mayores de 8 KiB; las evidencias siguen subiendo
 directamente a S3. Validar tráfico legítimo antes de producción. Se habilitan
-métricas sin muestrear solicitudes con JWT; los logs y alarmas se coordinarán
-con Jhonatan, manteniendo la retención acordada de 14 días cuando se incorporen.
+métricas sin muestrear solicitudes con JWT, logs protegidos y alarmas operativas
+con retención configurable de 14 días.
 
 Pendientes de despliegue: aplicar las migraciones con autorización; cargar sedes,
 usuarios y asignaciones reales; definir dominio/zona si se requieren; comprobar
@@ -134,8 +202,7 @@ login, región, permisos AWS, conectividad, CORS y eventos reales.
 El flujo real de verificación telefónica/SMS sigue pendiente; no se simula.
 Las protecciones `prevent_destroy` y `deletion_protection=ACTIVE` bloquean
 `destroy-dev.yml`: el procedimiento controlado de DEV se resolverá por separado.
-El requisito de logs sigue siendo 14 días; las retenciones heredadas de 7 días
-y el resto del monitoreo se coordinan con Jhonatan. No se modifica ese trabajo.
+Las retenciones heredadas se unifican en `log_retention_days` (14 días).
 
 ## Arquitectura
 
@@ -146,7 +213,7 @@ Navegador ──HTTPS──> CloudFront ──> S3 privado (HTML, CSS y JavaScri
                     ├── POST /servicios ──> Lambda RegistrarServicio ──> PostgreSQL
                     └── GET /servicios/{id} ──> Lambda ConsultarServicio ──> PostgreSQL
                                                 │
-                                                └── CloudWatch Logs (7 días)
+                                                └── CloudWatch Logs (14 días)
 ```
 
 El esquema anterior resume el MVP inicial. Ahora el navegador llama a `/api/*`
@@ -456,18 +523,22 @@ describe sin asignarle un nombre de campo.
 | `version` | `version` | Entero |
 | `telefonoVerificado` | `telefono_verificado_e164` | Cadena E.164 |
 
-Plantilla JSON del detalle de `EstadoActualizado`. Los marcadores deben
+Contrato implementado: source `servitech.servicios`, detail-type
+`ServicioEstadoActualizado`. El detalle usa las claves snake_case persistidas;
+Lambda 6 las transforma al esquema camelCase de AppSync.
+
+Plantilla JSON del detalle: Los marcadores deben
 reemplazarse por valores de la fila persistida. Los dos marcadores numéricos
 se sustituyen por enteros JSON.
 
 ```json
 {
-  "eventId": "<UUID registrado>",
-  "servicioId": "<ID entero del servicio>",
-  "clienteSub": "<sub del cliente>",
+  "event_id": "<UUID registrado>",
+  "servicio_id": "<ID entero del servicio>",
+  "cliente_sub": "<sub del cliente>",
   "estado": "<estado registrado>",
   "version": "<versión entera registrada>",
-  "telefonoVerificado": "<teléfono realmente verificado en E.164>"
+  "telefono_verificado_e164": "<teléfono realmente verificado en E.164>"
 }
 ```
 
@@ -543,59 +614,17 @@ RETURNING o.*;
 
 ## Prueba de registro y consulta
 
-Cada ejecución del script crea un registro real de prueba. Desde la raíz:
+`scripts/test_mvp.ps1` requiere `ApiUrl` HTTPS con el stage, `CognitoIdToken`
+como SecureString (obtenido por login Cognito/SRP), y datos reales autorizados:
+`Cliente`, `SedeId`, `Equipo`, `Descripcion`, `NumeroSerie`, `FechaRecepcion`
+(DateTimeOffset). No obtiene estado remoto ni imprime token o datos personales.
+El usuario necesita el grupo Cliente y la sede debe estar activa.
 
-```powershell
-.\scripts\test_mvp.ps1
-```
-
-El script obtiene `api_url` del estado existente en `terraform/`. También acepta
-la URL real, incluido el stage, como parámetro:
-
-```powershell
-$apiUrl = terraform -chdir=terraform output -raw api_url
-if ($LASTEXITCODE -ne 0) { throw 'No se pudo obtener api_url.' }
-.\scripts\test_mvp.ps1 -ApiUrl $apiUrl
-```
-
-Si Windows bloquea los archivos `.ps1`, se puede habilitar su ejecución solamente
-para este proceso, sin cambiar la política persistente del equipo:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_mvp.ps1
-```
-
-Realiza `POST /servicios` con este contenido y exige HTTP 201:
-
-```json
-{
-  "cliente": "Juan Perez",
-  "equipo": "Laptop",
-  "descripcion": "No enciende"
-}
-```
-
-Lee el `id` real del JSON devuelto y llama a `GET /servicios/{id}`. Exige HTTP
-200 y compara el ID y los tres campos con los datos enviados. Muestra el registro
-recuperado. Un timeout de POST puede ocurrir después de guardar: comprobar lo
-sucedido antes de repetir la prueba para evitar duplicados.
-
-También comprueba estos casos:
-
-| Caso | Solicitud | HTTP esperado |
-| --- | --- | --- |
-| POST válido | Los tres campos de texto no vacíos | 201 |
-| POST inválido | `{}` | 400 |
-| GET existente | ID devuelto por el POST | 200 |
-| GET inexistente | ID positivo que no exista en la base | 404 |
-
-Para el último caso, el script usa `2147483647` por defecto. Si ese ID existe,
-elegir otro ID positivo confirmado como inexistente mediante el parámetro
-`-MissingServiceId`. El script falla si recibe 200 y no declara ese caso aprobado.
-
-La prueba HTTP verifica el comportamiento de la API. Para acreditar persistencia,
-revisar junto al responsable de PostgreSQL el registro del ID creado en la tabla
-`servicios`; las Lambdas integradas ejecutan INSERT/SELECT reales.
+Cada ejecucion crea un registro real. Comprueba 201/200/400/404, el ID y los
+campos enviados. `MissingServiceId` debe ser un ID confirmado como inexistente.
+No ejecutar contra PROD con datos ficticios. Un timeout puede ocurrir despues
+del COMMIT: comprobar el ID antes de repetir una escritura. La persistencia,
+CORS y permisos reales deben verificarse en el despliegue coordinado.
 
 ## Prueba desde navegador y CORS
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime
 
 import boto3
 from servitech_authz import (
@@ -29,6 +30,23 @@ def get_request_body(event):
         value = body.get(field)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"El campo {field} debe ser un texto no vacío.")
+
+    for field in ("cliente", "equipo"):
+        if len(body[field]) > 150 or "\x00" in body[field]:
+            raise ValueError(f"El campo {field} excede el formato permitido.")
+    if "\x00" in body["descripcion"]:
+        raise ValueError("Descripción inválida.")
+    serie = body.get("numero_serie")
+    if not isinstance(serie, str) or not serie.strip() or len(serie) > 150 or "\x00" in serie:
+        raise ValueError("El número de serie es obligatorio (máximo 150 caracteres).")
+    try:
+        fecha = datetime.fromisoformat(body["fecha_recepcion"].replace("Z", "+00:00"))
+        if fecha.tzinfo is None:
+            raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ValueError("La fecha de recepción requiere ISO 8601 con zona horaria.") from None
+    body["numero_serie"] = serie.strip()
+    body["fecha_recepcion"] = fecha.isoformat()
 
     return body
 
@@ -88,13 +106,14 @@ def lambda_handler(event, context):
             cursor.execute(
                 """
                 INSERT INTO public.servicios (
-                    cliente, equipo, descripcion, cliente_sub, sede_id
+                    cliente, equipo, descripcion, numero_serie, fecha_recepcion, cliente_sub, sede_id
                 )
-                SELECT %s, %s, %s, %s, id
+                SELECT %s, %s, %s, %s, %s, %s, id
                 FROM public.sedes WHERE id = %s AND activa
                 RETURNING id;
                 """,
                 (body["cliente"], body["equipo"], body["descripcion"],
+                 body["numero_serie"], body["fecha_recepcion"],
                  identity.sub, sede_id),
             )
             created = cursor.fetchone()

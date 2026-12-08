@@ -23,6 +23,7 @@ window.ServitechAuth = (() => {
   let challenge = null;
   let callbacks = null;
   let epoch = 0;
+  let roles = [];
 
   function message(text, state = "error") {
     status.textContent = text;
@@ -38,6 +39,7 @@ window.ServitechAuth = (() => {
     user?.signOut();
     user = null;
     signedIn = false;
+    roles = [];
     challenge = null;
     callbacks = null;
     values.clear();
@@ -102,6 +104,7 @@ window.ServitechAuth = (() => {
         if (attempt !== epoch) return;
         if (!session.isValid()) return fail();
         signedIn = true;
+        roles = session.getIdToken().payload["cognito:groups"] || [];
         challenge = null;
         form.reset();
         challengeForm.reset();
@@ -152,6 +155,7 @@ window.ServitechAuth = (() => {
     configured: Boolean(pool),
     isSignedIn: () => signedIn,
     epoch: () => epoch,
+    roles: () => [...roles],
     getToken() {
       return new Promise((resolve, reject) => {
         const rejectSession = () => reject(Object.assign(new Error("Inicia sesión para continuar."), { code: "AUTH_REQUIRED" }));
@@ -163,6 +167,11 @@ window.ServitechAuth = (() => {
           if (error || !session?.isValid()) {
             clearSession("La sesión terminó. Vuelve a iniciar sesión.");
             return rejectSession();
+          }
+          const nextRoles = session.getIdToken().payload["cognito:groups"] || [];
+          if (JSON.stringify(nextRoles) !== JSON.stringify(roles)) {
+            roles = nextRoles;
+            notify();
           }
           resolve(session.getIdToken().getJwtToken());
         });

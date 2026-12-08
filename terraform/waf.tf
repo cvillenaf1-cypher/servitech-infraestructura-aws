@@ -6,6 +6,25 @@ resource "aws_wafv2_web_acl" "frontend" {
   description = "Proteccion del portal CloudFront y su comportamiento /api/*"
   scope       = "CLOUDFRONT"
 
+  # Proteger fragmentos de Body incluidos en RuleMatchDetails.
+  data_protection_config {
+    data_protection {
+      action = "SUBSTITUTION"
+      field { field_type = "BODY" }
+    }
+    data_protection {
+      action = "SUBSTITUTION"
+      field { field_type = "QUERY_STRING" }
+    }
+    data_protection {
+      action = "SUBSTITUTION"
+      field {
+        field_type = "SINGLE_HEADER"
+        field_keys = ["authorization", "cookie", "x-amz-security-token"]
+      }
+    }
+  }
+
   default_action {
     allow {}
   }
@@ -66,6 +85,25 @@ resource "aws_wafv2_web_acl" "api" {
   description = "Proteccion regional del stage existente de API Gateway"
   scope       = "REGIONAL"
 
+  # Proteger fragmentos de Body incluidos en RuleMatchDetails.
+  data_protection_config {
+    data_protection {
+      action = "SUBSTITUTION"
+      field { field_type = "BODY" }
+    }
+    data_protection {
+      action = "SUBSTITUTION"
+      field { field_type = "QUERY_STRING" }
+    }
+    data_protection {
+      action = "SUBSTITUTION"
+      field {
+        field_type = "SINGLE_HEADER"
+        field_keys = ["authorization", "cookie", "x-amz-security-token"]
+      }
+    }
+  }
+
   default_action {
     allow {}
   }
@@ -121,7 +159,7 @@ resource "aws_wafv2_web_acl" "api" {
   }
 }
 
-# Se conserva dev durante el desarrollo, sin crear el stage prod del diagrama.
+# El stage es configurable; dev sigue siendo el valor predeterminado.
 resource "aws_wafv2_web_acl_association" "api" {
   resource_arn = aws_api_gateway_stage.dev.arn
   web_acl_arn  = aws_wafv2_web_acl.api.arn

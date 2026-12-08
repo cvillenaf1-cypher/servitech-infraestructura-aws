@@ -17,6 +17,7 @@ def solicitud(grupos=("Cliente",), **body):
     request["body"] = json.dumps(body or {
         "cliente": "Sintético", "equipo": "Prueba", "descripcion": "Prueba",
         "sede_id": "A", "cliente_sub": "suplantado",
+        "numero_serie": "SERIE-PRUEBA", "fecha_recepcion": "2026-11-24T10:00:00-05:00",
     })
     return request
 

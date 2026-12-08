@@ -9,7 +9,7 @@ output "frontend_api_url" {
 }
 
 output "api_url" {
-  description = "URL base de API Gateway, incluido el stage dev."
+  description = "URL base de API Gateway, incluido el stage configurado."
   value       = aws_api_gateway_stage.dev.invoke_url
 }
 
@@ -86,4 +86,44 @@ output "cognito_user_pool_arn" {
 output "cognito_app_client_id" {
   description = "ID público del App Client del portal; no tiene secreto."
   value       = aws_cognito_user_pool_client.portal.id
+}
+
+output "backup_vault_arn" {
+  value = try(aws_backup_vault.local[0].arn, null)
+  precondition {
+    condition     = var.backup_copy == null || var.backup_configuration != null
+    error_message = "backup_copy requiere backup_configuration con periodicidad y retención aprobadas."
+  }
+}
+output "backup_role_arn" {
+  value = try(aws_iam_role.backup[0].arn, null)
+}
+
+output "database_storage_kms_key_arn" {
+  description = "Clave real de almacenamiento RDS; usarla al revisar las políticas de copia."
+  value       = aws_db_instance.postgres.kms_key_id
+}
+
+output "api_gateway_cloudwatch_role_arn" {
+  description = "Rol regional que deben reutilizar los demás estados de la misma cuenta/región."
+  value       = var.api_gateway_logging.existing_cloudwatch_role_arn != null ? var.api_gateway_logging.existing_cloudwatch_role_arn : try(aws_iam_role.regional_api_logs[0].arn, null)
+}
+output "appsync_graphql_url" {
+  value = aws_appsync_graphql_api.servitech_tiempo_real.uris["GRAPHQL"]
+}
+
+output "dlq_replay_config" {
+  value = {
+    region    = var.aws_region
+    queue_url = aws_sqs_queue.notificaciones_dlq.url
+    sms_table = aws_dynamodb_table.notificaciones_idempotencia.name
+    targets = {
+      realtime = { function_arn = aws_lambda_function.publicar_tiempo_real.arn, rule_arn = aws_cloudwatch_event_rule.servicio_tiempo_real.arn }
+      sms      = { function_arn = aws_lambda_function.enviar_notificacion.arn, rule_arn = aws_cloudwatch_event_rule.servicio_notificacion.arn }
+    }
+  }
+}
+
+output "dlq_operator_policy_arn" {
+  value = aws_iam_policy.revisar_reenviar_dlq.arn
 }

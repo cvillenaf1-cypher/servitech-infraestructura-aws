@@ -71,7 +71,7 @@ resource "aws_lambda_permission" "api_registrar" {
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.registrar_servicio.function_name
   principal     = "apigateway.amazonaws.com"
-  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/dev/POST/servicios"
+  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/${var.api_stage_name}/POST/servicios"
 }
 
 resource "aws_lambda_permission" "api_consultar" {
@@ -79,7 +79,7 @@ resource "aws_lambda_permission" "api_consultar" {
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.consultar_servicio.function_name
   principal     = "apigateway.amazonaws.com"
-  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/dev/GET/servicios/*"
+  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/${var.api_stage_name}/GET/servicios/*"
 }
 
 # Las rutas existentes se conservan; solo se añaden los tres subrecursos.
@@ -140,7 +140,7 @@ resource "aws_lambda_permission" "api_service_action" {
   action        = "lambda:InvokeFunction"
   function_name = each.value.name
   principal     = "apigateway.amazonaws.com"
-  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/dev/${each.value.method}/servicios/*/${each.key}"
+  source_arn    = "${aws_api_gateway_rest_api.servitech.execution_arn}/${var.api_stage_name}/${each.value.method}/servicios/*/${each.key}"
 }
 
 resource "aws_api_gateway_gateway_response" "cors_errors" {
@@ -263,6 +263,28 @@ resource "aws_api_gateway_deployment" "servitech" {
 resource "aws_api_gateway_stage" "dev" {
   rest_api_id          = aws_api_gateway_rest_api.servitech.id
   deployment_id        = aws_api_gateway_deployment.servitech.id
-  stage_name           = "dev"
+  stage_name           = var.api_stage_name
   xray_tracing_enabled = true
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.api_access.arn
+    format = jsonencode({
+      requestId         = "$context.requestId", method = "$context.httpMethod"
+      status            = "$context.status", latency = "$context.responseLatency"
+      integrationStatus = "$context.integration.status"
+    })
+  }
+  depends_on = [aws_api_gateway_account.regional_logs]
+  lifecycle {
+    precondition {
+      condition     = var.api_gateway_logging.manage_regional_account || var.api_gateway_logging.existing_cloudwatch_role_arn != null
+      error_message = "Designa un único propietario regional de API Gateway logs o indica el rol YA configurado para reutilizarlo sin administrar el singleton."
+    }
+    precondition {
+      condition = var.api_gateway_logging.existing_cloudwatch_role_arn == null ? true : startswith(
+        var.api_gateway_logging.existing_cloudwatch_role_arn,
+        "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/"
+      )
+      error_message = "El rol regional reutilizado debe pertenecer a esta cuenta y partición."
+    }
+  }
 }

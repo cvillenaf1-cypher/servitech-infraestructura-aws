@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 
 import boto3
 from servitech_authz import (
@@ -13,6 +14,19 @@ from botocore.config import Config
 
 class CognitoNoDisponible(RuntimeError):
     """No se pudo completar la consulta del propietario de forma segura."""
+
+
+class HttpDeadline:
+    """Mantener el presupuesto HTTP anterior aunque el worker necesite 60 s."""
+    def __init__(self, context):
+        self.context = context
+        self.deadline = time.monotonic() + 15
+
+    def get_remaining_time_in_millis(self):
+        remaining = int(max(0, self.deadline - time.monotonic()) * 1000)
+        if self.context is not None:
+            remaining = min(remaining, self.context.get_remaining_time_in_millis())
+        return remaining
 
 
 def get_connection():
@@ -78,7 +92,7 @@ def validate_request(event):
 
     estado = body.get("estado")
 
-    if not isinstance(estado, str) or not estado.strip():
+    if not isinstance(estado, str) or not estado.strip() or len(estado.strip()) > 60 or "\x00" in estado:
         raise ValueError("El estado es obligatorio.")
 
     return service_id, estado.strip()
@@ -355,7 +369,9 @@ def publicar_evento_pendiente(connection, event_id, cambio, telefono):
     }
 
     try:
-        resultado = boto3.client("events").put_events(
+        resultado = boto3.client("events", config=Config(
+            connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 1},
+        )).put_events(
             Entries=[{
                 "Source": "servitech.servicios",
                 "DetailType": "ServicioEstadoActualizado",
@@ -412,7 +428,7 @@ def publicar_evento_pendiente(connection, event_id, cambio, telefono):
         except Exception:
             connection.rollback()
 
-        print("ActualizarEstado: evento pendiente de reintento.")
+        print(json.dumps({"outbox_failure": 1}))
         return False
 
 
@@ -425,6 +441,14 @@ def verificar_rol_estado(event):
 
 
 def lambda_handler(event, context):
+    # API Gateway siempre entrega requestContext. El marcador solo es una ruta
+    # interna; su autorizaci?n reside en lambda:InvokeFunction del rol Scheduler.
+    if isinstance(event, dict) and event == {"internalOperation": "dispatchOutbox"}:
+        from outbox_dispatch import dispatch_pending
+        return dispatch_pending(event, context)
+
+    context = HttpDeadline(context)
+
     try:
         service_id, estado_nuevo = validate_request(event)
     except ValueError as error:

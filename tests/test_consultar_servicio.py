@@ -5,7 +5,7 @@ import types
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 # Evita necesitar AWS o PostgreSQL para estas pruebas.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lambda" / "shared"))
@@ -111,6 +111,8 @@ class TestConsultarServicio(unittest.TestCase):
             "Laptop",
             "Pantalla dañada",
             datetime(2026, 11, 24),
+            "SERIE-PRUEBA", datetime(2026, 11, 24), "Revisado", "Pendiente",
+            None, "Recibido", 0, "A",
         )
 
         conexion = ConexionFalsa(servicio)
@@ -125,6 +127,41 @@ class TestConsultarServicio(unittest.TestCase):
         self.assertEqual(resultado["statusCode"], 200)
         datos = json.loads(resultado["body"])
         self.assertEqual(datos["id"], 10)
+        self.assertEqual(datos["numero_serie"], "SERIE-PRUEBA")
+        self.assertEqual(datos["estado"], "Recibido")
+
+    def test_suscripcion_consulta_permisos_y_devuelve_identidad_confiable(self):
+        row = (10, "Ana", "Laptop", "Pantalla", datetime(2026, 11, 24))
+        connection = ConexionFalsa(row)
+        request = {"internalOperation": "authorizeSubscription", "servicioId": "10", "identity": {"claims": {"sub": "cliente-123", "cognito:groups": ["Cliente"]}}}
+        with patch.object(modulo, "get_connection", return_value=connection):
+            result = modulo.lambda_handler(request, None)
+        self.assertEqual(result, {"servicioId": "10", "audienciaSub": "cliente-123"})
+        self.assertIn("auth_site.activa", connection.cursor_falso.consulta)
+
+    def test_http_no_puede_solicitar_audiencia_interna(self):
+        request = evento("cliente-123")
+        request["internalOperation"] = "eventAudience"
+        request["servicioId"] = "10"
+        connection = ConexionFalsa(None)
+        with patch.object(modulo, "get_connection", return_value=connection), patch.object(modulo, "event_audience") as audience:
+            result = modulo.lambda_handler(request, None)
+        self.assertEqual(result["statusCode"], 404)
+        audience.assert_not_called()
+
+    def test_audiencia_cliente_solo_propietario_asignaciones_solo_operativas(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("owner", ["Cliente"]), ("staff", ["Administrador"])]
+        with patch.object(modulo, "get_connection", return_value=connection):
+            result = modulo.event_audience(10, "anterior")
+        query, params = cursor.execute.call_args.args
+        self.assertEqual(params, (10, "Administrador", "Técnico", "anterior"))
+        self.assertIn("WHERE a.rol IN (%s, %s)", query)
+        self.assertIn("svc.cliente_sub AS sub, 'Cliente'", query)
+        self.assertIn("s.activa", query)
+        self.assertIn("a.activo", query)
+        self.assertEqual(result["candidates"][0], {"sub": "owner", "roles": ["Cliente"]})
 
 
 if __name__ == "__main__":

@@ -44,6 +44,8 @@ def validate_request(event):
     if not isinstance(params, dict):
         raise ValueError("ID inválido.")
 
+    if isinstance(params.get("id"), bool) or not isinstance(params.get("id"), (str, int)):
+        raise ValueError("ID inválido.")
     try:
         service_id = int(params.get("id"))
         if service_id <= 0:
@@ -70,7 +72,7 @@ def validate_request(event):
     for key in ("diagnostico", "tratamiento"):
         if key in changes:
             value = changes[key]
-            if not isinstance(value, str) or not value.strip():
+            if not isinstance(value, str) or not value.strip() or "\x00" in value:
                 raise ValueError(f"El campo {key} debe ser un texto no vacío.")
             changes[key] = value.strip()
 

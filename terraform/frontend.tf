@@ -57,7 +57,7 @@ data "aws_cloudfront_response_headers_policy" "security" {
 resource "aws_cloudfront_function" "api_path" {
   name    = "${local.name_prefix}-api-path"
   runtime = "cloudfront-js-2.0"
-  comment = "Retira /api; el origen añade el stage dev existente"
+  comment = "Retira /api; el origen añade el stage configurado"
   publish = true
   code    = file("${path.module}/../frontend/api-path.js")
 }
@@ -219,6 +219,7 @@ resource "aws_s3_object" "frontend_config" {
   content = "window.SERVITECH_CONFIG = ${jsonencode({
     userPoolId = aws_cognito_user_pool.servitech.id
     clientId   = aws_cognito_user_pool_client.portal.id
+    graphqlUrl = aws_appsync_graphql_api.servitech_tiempo_real.uris["GRAPHQL"]
   })};"
   content_type  = "text/javascript; charset=utf-8"
   cache_control = "no-store"

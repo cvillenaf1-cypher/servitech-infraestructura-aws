@@ -5,8 +5,9 @@ resource "aws_appsync_graphql_api" "servitech_tiempo_real" {
   authentication_type = "AMAZON_COGNITO_USER_POOLS"
 
   user_pool_config {
-    user_pool_id   = aws_cognito_user_pool.servitech.id
-    default_action = "ALLOW"
+    user_pool_id        = aws_cognito_user_pool.servitech.id
+    default_action      = "ALLOW"
+    app_id_client_regex = "^${aws_cognito_user_pool_client.portal.id}$"
   }
 
   # Las Lambda publicaran usando su rol IAM.
@@ -30,7 +31,8 @@ resource "aws_appsync_graphql_api" "servitech_tiempo_real" {
       servicioId: ID!
       version: String!
       estado: String!
-      clienteSub: ID!
+      clienteSub: ID! @aws_iam
+      audienciaSub: ID! @aws_iam
     }
 
     input EstadoServicioInput {
@@ -39,6 +41,7 @@ resource "aws_appsync_graphql_api" "servitech_tiempo_real" {
       version: String!
       estado: String!
       clienteSub: ID!
+      audienciaSub: ID!
     }
 
     type Mutation {
@@ -47,7 +50,7 @@ resource "aws_appsync_graphql_api" "servitech_tiempo_real" {
     }
 
     type Subscription {
-      onEstadoActualizado: EstadoServicio
+      onEstadoActualizado(servicioId: ID!): EstadoServicio
         @aws_subscribe(mutations: ["publicarEstado"])
         @aws_cognito_user_pools
     }
@@ -79,7 +82,7 @@ resource "aws_appsync_resolver" "publicar_estado" {
     export function request(ctx) {
       const input = ctx.args.input;
 
-      if (!input.eventId || !input.clienteSub) {
+      if (!input.eventId || !input.clienteSub || !input.audienciaSub) {
         util.error('Datos del evento incompletos', 'BadRequest');
       }
 
@@ -92,40 +95,69 @@ resource "aws_appsync_resolver" "publicar_estado" {
   JS
 }
 
-# Cada cliente solo recibe eventos asociados a su Cognito sub.
+
+# AppSync obtiene la identidad de Cognito y consulta permisos efectivos en PostgreSQL.
+resource "aws_iam_role" "appsync_consultar" {
+  name = "${local.name_prefix}-appsync-consultar"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow", Principal = { Service = "appsync.amazonaws.com" }
+      Action = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        ArnEquals    = { "aws:SourceArn" = aws_appsync_graphql_api.servitech_tiempo_real.arn }
+      }
+    }]
+  })
+}
+resource "aws_iam_role_policy" "appsync_consultar" {
+  role = aws_iam_role.appsync_consultar.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.consultar_servicio.arn }]
+  })
+}
+resource "aws_appsync_datasource" "consultar" {
+  api_id           = aws_appsync_graphql_api.servitech_tiempo_real.id
+  name             = "ConsultarServicio"
+  type             = "AWS_LAMBDA"
+  service_role_arn = aws_iam_role.appsync_consultar.arn
+  lambda_config { function_arn = aws_lambda_function.consultar_servicio.arn }
+  depends_on = [aws_iam_role_policy.appsync_consultar]
+}
 resource "aws_appsync_resolver" "suscripcion_estado" {
   api_id      = aws_appsync_graphql_api.servitech_tiempo_real.id
   type        = "Subscription"
   field       = "onEstadoActualizado"
-  data_source = aws_appsync_datasource.tiempo_real_none.name
-
+  data_source = aws_appsync_datasource.consultar.name
   runtime {
     name            = "APPSYNC_JS"
     runtime_version = "1.0.0"
   }
-
   code = <<-JS
     import { util, extensions } from '@aws-appsync/utils';
-
     export function request(ctx) {
-      return { payload: null };
-    }
-
-    export function response(ctx) {
-      if (!ctx.identity || !ctx.identity.sub) {
-        util.unauthorized();
-      }
-
-      const filtro = {
-        clienteSub: {
-          eq: ctx.identity.sub
+      if (!ctx.identity || !ctx.identity.sub) util.unauthorized();
+      return {
+        operation: 'Invoke',
+        payload: {
+          internalOperation: 'authorizeSubscription',
+          servicioId: ctx.args.servicioId,
+          identity: {claims: ctx.identity.claims}
         }
       };
-
-      extensions.setSubscriptionFilter(
-        util.transform.toSubscriptionFilter(filtro)
-      );
-
+    }
+    export function response(ctx) {
+      if (ctx.error || !ctx.result || ctx.result.audienciaSub !== ctx.identity.sub || ctx.result.servicioId !== ctx.args.servicioId) {
+        util.unauthorized();
+      }
+      // El navegador no decide grupos, sedes ni destinatarios.
+      // Lambda 6 vuelve a comprobar asignaciones y grupos Cognito al publicar.
+      extensions.setSubscriptionFilter(util.transform.toSubscriptionFilter({
+        servicioId: {eq: ctx.result.servicioId},
+        audienciaSub: {eq: ctx.identity.sub}
+      }));
       return null;
     }
   JS

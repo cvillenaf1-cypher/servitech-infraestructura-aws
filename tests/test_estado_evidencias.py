@@ -62,6 +62,14 @@ def evento(sub="usuario-123", grupos=None):
 
 class TestEstado(unittest.TestCase):
 
+    def test_http_no_se_convierte_en_scheduler(self):
+        request = evento(grupos=["Cliente"])
+        request["internalOperation"] = "dispatchOutbox"
+        with patch.object(estado, "get_connection") as connect:
+            result = estado.lambda_handler(request, None)
+        self.assertEqual(result["statusCode"], 403)
+        connect.assert_not_called()
+
     def test_cliente_no_puede_actualizar(self):
         with patch.object(
             estado,
