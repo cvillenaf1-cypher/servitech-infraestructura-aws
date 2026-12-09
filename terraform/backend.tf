@@ -1,7 +1,9 @@
 terraform {
   backend "s3" {
-    key          = "lab09/dev/terraform.tfstate"
-    encrypt      = true
-    use_lockfile = true
+    # Conservar la clave histórica: cambiarla movería el estado implícitamente.
+    key                  = "lab09/dev/terraform.tfstate"
+    workspace_key_prefix = "env:"
+    encrypt              = true
+    use_lockfile         = true
   }
 }
