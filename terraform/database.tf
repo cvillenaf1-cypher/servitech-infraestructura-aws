@@ -1,3 +1,4 @@
+
 resource "aws_db_subnet_group" "servitech" {
   name = "${local.name_prefix}-db-subnet-group"
 
@@ -14,8 +15,9 @@ resource "aws_db_subnet_group" "servitech" {
 resource "aws_db_instance" "postgres" {
   identifier = "${local.name_prefix}-postgres"
 
-  # RDS selects the current default PostgreSQL version for this region.
+  # Versión fijada para garantizar reproducibilidad.
   engine         = "postgres"
+  engine_version = "18.3"
   instance_class = "db.t4g.micro"
   db_name        = "servitech"
   port           = 5432
@@ -32,6 +34,7 @@ resource "aws_db_instance" "postgres" {
   vpc_security_group_ids = [aws_security_group.rds.id]
   publicly_accessible    = false
   multi_az               = true
+  deletion_protection    = true
 
   backup_retention_period   = 7
   skip_final_snapshot       = false
@@ -44,6 +47,7 @@ resource "aws_db_instance" "postgres" {
   # El cambio de CMK exige migrar/restaurar por separado, jamás reemplazar datos.
   lifecycle {
     prevent_destroy = true
+
     precondition {
       condition = var.database_storage_kms_key_arn == null ? true : (
         data.aws_kms_key.database_storage[0].key_manager == "CUSTOMER" &&
@@ -68,23 +72,30 @@ resource "aws_kms_key" "database_storage" {
   description             = "CMK de almacenamiento RDS ServiTech"
   enable_key_rotation     = true
   deletion_window_in_days = 30
+
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat([{
-      Sid       = "SourceAdministration", Effect = "Allow"
+      Sid       = "SourceAdministration"
+      Effect    = "Allow"
       Principal = { AWS = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root" }
-      Action    = "kms:*", Resource = "*"
+      Action    = "kms:*"
+      Resource  = "*"
       }], var.backup_copy == null ? [] : [
       {
-        Sid       = "DestinationCopyUse", Effect = "Allow"
+        Sid       = "DestinationCopyUse"
+        Effect    = "Allow"
         Principal = { AWS = "arn:${data.aws_partition.current.partition}:iam::${var.backup_copy.destination_account_id}:root" }
-        Action    = ["kms:Decrypt", "kms:DescribeKey", "kms:ReEncryptFrom"], Resource = "*"
+        Action    = ["kms:Decrypt", "kms:DescribeKey", "kms:ReEncryptFrom"]
+        Resource  = "*"
         Condition = { StringEquals = { "aws:PrincipalOrgID" = var.backup_copy.organization_id } }
       },
       {
-        Sid       = "DestinationCopyGrants", Effect = "Allow"
+        Sid       = "DestinationCopyGrants"
+        Effect    = "Allow"
         Principal = { AWS = "arn:${data.aws_partition.current.partition}:iam::${var.backup_copy.destination_account_id}:root" }
-        Action    = ["kms:CreateGrant"], Resource = "*"
+        Action    = ["kms:CreateGrant"]
+        Resource  = "*"
         Condition = {
           Bool         = { "kms:GrantIsForAWSResource" = "true" }
           StringEquals = { "aws:PrincipalOrgID" = var.backup_copy.organization_id }
@@ -92,5 +103,8 @@ resource "aws_kms_key" "database_storage" {
       }
     ])
   })
-  lifecycle { prevent_destroy = true }
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
