@@ -4,6 +4,39 @@ ServiTech permite registrar y consultar servicios técnicos. Terraform administr
 la infraestructura del MVP. La demostración requiere un INSERT real en PostgreSQL
 y un SELECT del mismo registro por el ID devuelto; una respuesta simulada no basta.
 
+## Guía rápida: desplegar desde GitHub Actions
+
+Un push o merge a `development` o `main` ejecuta `ServiTech CI`: construye los paquetes y valida el proyecto, pero **no modifica los recursos de AWS**. El despliegue de infraestructura se inicia manualmente y siempre sigue el flujo `plan` → revisión → `apply`. Los siete paquetes Lambda se construyen dentro del workflow; no es necesario subir ZIP manualmente.
+
+### Desplegar DEV
+
+1. Confirma que los cambios ya están en la rama `development` y que `ServiTech CI` terminó correctamente.
+2. En GitHub, abre **Actions** → **ServiTech Deploy DEV/PROD** → **Run workflow**.
+3. Selecciona la rama `development`, el ambiente `dev` y la operación `plan`. Ejecuta el workflow.
+4. Cuando termine, revisa el resumen. Registra exactamente el **Commit** y la **Huella del plan privado**. Revisa también los valores completos del plan por el canal administrativo privado descrito más abajo; el resumen de Actions solo muestra tipos, nombres estáticos y acciones.
+5. Solo después de aprobar el plan, vuelve a ejecutar el mismo workflow sobre la misma rama y el mismo commit. Selecciona `dev` y `apply`, y completa `reviewed_commit` y `reviewed_digest` con el SHA y la huella del plan revisado.
+6. Si GitHub solicita aprobación del Environment `dev`, aprueba únicamente después de revisar el plan. El workflow vuelve a generar el plan y aplica solo si coincide con la huella aprobada. Si cambia, se detiene: hay que generar y revisar un plan nuevo.
+7. Tras un `apply` exitoso, verifica los recursos en AWS y ejecuta las pruebas funcionales reales del servicio.
+
+### Desplegar PROD
+
+Repite el mismo procedimiento usando la rama `main` y el ambiente `prod`. PROD requiere que DEV haya sido validado, que exista el ajuste regional de logs compartido obtenido desde DEV y que se cumplan las aprobaciones del Environment `prod`. No uses `development` para desplegar PROD ni `main` para desplegar DEV.
+
+### Antes de ejecutar el workflow
+
+- Deben existir los GitHub Environments `dev-plan`, `dev`, `prod-plan` y `prod`, con las variables y secretos documentados en **Ambientes y despliegue manual**.
+- Deben estar configurados los cuatro roles OIDC de IAM, cada uno limitado a su Environment y operación.
+- Deben haberse inventariado y respaldado los estados S3 existentes y confirmado el workspace correcto. No inicies un estado vacío sobre recursos existentes ni migres el estado automáticamente.
+- Deben existir los secretos de aplicación y la configuración Terraform de cada ambiente.
+- Solo después de completar la preparación administrativa y verificar los estados se debe establecer `DEPLOYMENT_READY=true`. No lo actives para saltarte una validación.
+- Las migraciones SQL, la carga de usuarios/sedes/asignaciones y las pruebas reales indicadas en este README son tareas administrativas separadas; el workflow de Terraform no las ejecuta.
+
+Si el paso **Comprobar rama, revisión y preparación administrativa** falla, revisa primero el Environment seleccionado, sus variables/secretos, el rol OIDC, el bucket/estado y `DEPLOYMENT_READY`. El fallo no demuestra por sí solo que falte código Terraform. No ejecutes `terraform apply` manualmente como atajo.
+
+### Retirada de DEV
+
+`destroy-dev.yml` es deliberadamente un workflow informativo: **no ejecuta `terraform destroy` ni modifica AWS**. RDS y Cognito conservan protecciones contra destrucción y DEV mantiene recursos/ajustes regionales compartidos con PROD. La retirada requiere un procedimiento separado, inventario y respaldo de datos, restauración verificada, revisión de dependencias compartidas y autorización expresa. No retires las protecciones ni borres recursos para desbloquear un despliegue.
+
 ## Identidad, autorización y API
 
 La referencia es exclusivamente la Página 3 del diagrama oficial, junto con
