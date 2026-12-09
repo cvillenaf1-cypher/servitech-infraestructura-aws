@@ -1,23 +1,25 @@
-name: ServiTech Deploy DEV y PROD
+name: ServiTech Deploy DEV/PROD (manual, plan + apply revisado)
+run-name: "ServiTech ${{ inputs.environment }} / ${{ inputs.operation }} / ${{ github.ref_name }}"
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: Ambiente (dev desde development, prod desde main)
+        description: Ambiente destino. DEV requiere development; PROD requiere main.
         type: choice
         options: [dev, prod]
         required: true
       operation:
-        description: Ejecutar plan primero; apply exige su revision
+        description: Plan (por defecto) o apply de la huella revisada.
         type: choice
         options: [plan, apply]
+        default: plan
         required: true
       reviewed_commit:
-        description: SHA completo revisado (obligatorio para apply)
+        description: SHA completo del commit del plan revisado (solo apply).
         type: string
       reviewed_digest:
-        description: SHA256 del plan revisado (obligatorio para apply)
+        description: Huella SHA256 exacta del plan revisado (solo apply).
         type: string
 
 permissions:
