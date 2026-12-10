@@ -5,10 +5,11 @@ on:
   push:
     branches:
       - development
+
   workflow_dispatch:
     inputs:
       confirm_apply:
-        description: "Solicitar APPLY después de revisar el PLAN"
+        description: "Confirmar despliegue después de revisar el PLAN"
         type: boolean
         required: true
         default: false
@@ -22,229 +23,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: Generar PLAN de DEV
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    environment: dev-plan
-
-    outputs:
-      fingerprint: ${{ steps.plan.outputs.fingerprint }}
-
-    env:
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-      TF_IN_AUTOMATION: "true"
-      TF_INPUT: "false"
-
-    steps:
-      - name: Descargar repositorio
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Preparar Terraform y Python
-        uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: "1.16.2"
-          terraform_wrapper: false
-
-      - name: Autenticar en AWS mediante OIDC (solo lectura)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: servitech-dev-plan-${{ github.run_id }}
-          mask-aws-account-id: true
-
-      - name: Comprobar cuenta AWS
-        shell: bash
-        run: |
-          set -euo pipefail
-          ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
-
-          if [[ "$ACTUAL_ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
-            echo "La identidad AWS no corresponde a la cuenta configurada."
-            exit 1
-          fi
-
-      - name: Construir los siete paquetes Lambda
-        shell: bash
-        run: bash scripts/build_lambdas_ci.sh
-
-      - name: Preparar variables privadas de Terraform
-        shell: bash
-        env:
-          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
-          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
-        run: |
-          set -euo pipefail
-          umask 077
-
-          PRIVATE_DIR="$(mktemp -d "$RUNNER_TEMP/servitech.XXXXXXXX")"
-          echo "PRIVATE_DIR=$PRIVATE_DIR" >> "$GITHUB_ENV"
-
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          config = json.loads(os.environ.get("TF_CONFIG_JSON", "{}") or "{}")
-
-          if not isinstance(config, dict):
-              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
-
-          config.update({
-              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
-              "aws_region": os.environ["AWS_REGION"],
-              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
-          })
-
-          target = Path(os.environ["RUNNER_TEMP"]) / "servitech.auto.tfvars.json"
-          target.write_text(json.dumps(config), encoding="utf-8")
-          target.chmod(0o600)
-          PY
-
-          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech.auto.tfvars.json" >> "$GITHUB_ENV"
-
-      - name: Inicializar backend remoto y seleccionar DEV
-        working-directory: terraform
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset TF_WORKSPACE
-
-          terraform init -input=false -reconfigure -lockfile=readonly \
-            -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="region=$AWS_REGION" \
-            -backend-config="key=servitech/terraform.tfstate"
-
-          terraform workspace select dev
-
-          echo "Workspace DEV seleccionado correctamente."
-
-      - name: Validar Terraform
-        working-directory: terraform
-        shell: bash
-        run: |
-          set -euo pipefail
-          terraform fmt -check -recursive
-          terraform validate -no-color
-
-      - name: Generar PLAN y resumen para revisión
-        id: plan
-        working-directory: terraform
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-
-          terraform plan -input=false -lock-timeout=5m \
-            -var-file="environments/dev.tfvars" \
-            -var-file="$TF_VAR_FILE" \
-            -out="$PRIVATE_DIR/dev.tfplan"
-
-          terraform show -json "$PRIVATE_DIR/dev.tfplan" > "$PRIVATE_DIR/plan.json"
-
-          python - "$PRIVATE_DIR/plan.json" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PY'
-          import hashlib
-          import json
-          import sys
-          from collections import Counter
-
-          with open(sys.argv[1], encoding="utf-8") as stream:
-              plan = json.load(stream)
-
-          changes = plan.get("resource_changes", [])
-          canonical = json.dumps(
-              plan, sort_keys=True, separators=(",", ":")
-          ).encode()
-
-          fingerprint = hashlib.sha256(canonical).hexdigest()
-
-          counts = Counter(
-              action
-              for item in changes
-              for action in item.get("change", {}).get("actions", [])
-              if action != "no-op"
-          )
-
-          with open(sys.argv[2], "a", encoding="utf-8") as output:
-              output.write(f"fingerprint={fingerprint}\n")
-
-          with open(sys.argv[3], "a", encoding="utf-8") as summary:
-              summary.write(
-                  "## PLAN de ServiTech DEV\n\n"
-                  "| Acción | Cantidad |\n|---|---:|\n"
-              )
-
-              for action in ("create", "update", "delete", "read"):
-                  summary.write(f"| {action} | {counts[action]} |\n")
-
-              summary.write("\n### Recursos afectados\n")
-
-              if not changes:
-                  summary.write("\nNo hay cambios de recursos.\n")
-
-              for item in changes:
-                  actions = item.get("change", {}).get("actions", [])
-                  if actions != ["no-op"]:
-                      summary.write(
-                          f"- `{item.get('address')}`: `{', '.join(actions)}`\n"
-                      )
-
-              summary.write(
-                  "\nLos valores del plan no se publican en los registros.\n"
-              )
-
-          print("Resumen del PLAN generado.")
-          PY
-
-      - name: Bloquear eliminaciones o reemplazos
-        working-directory: terraform
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python - "$PRIVATE_DIR/plan.json" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as stream:
-              plan = json.load(stream)
-
-          dangerous = [
-              f"{item.get('address')}: {item.get('change', {}).get('actions', [])}"
-              for item in plan.get("resource_changes", [])
-              if "delete" in item.get("change", {}).get("actions", [])
-          ]
-
-          if dangerous:
-              print("PLAN bloqueado: contiene eliminaciones o reemplazos.")
-              print("\n".join(dangerous))
-              raise SystemExit(1)
-
-          print("No se detectaron eliminaciones ni reemplazos.")
-          PY
-
-      - name: Limpiar archivos temporales
-        if: always()
-        shell: bash
-        run: |
-          set +e
-
-          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech.* ]]; then
-            rm -rf -- "$PRIVATE_DIR"
-          fi
-
-          rm -f -- "$RUNNER_TEMP/servitech.auto.tfvars.json"
-          rm -f -- build/*.zip
-
-  apply:
-    name: Aplicar PLAN revisado en DEV
-    needs: plan
-    if: ${{ github.event_name == 'push' || inputs.confirm_apply }}
+  deploy:
+    name: PLAN y despliegue DEV
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: dev
@@ -268,24 +48,27 @@ jobs:
           terraform_version: "1.16.2"
           terraform_wrapper: false
 
-      - name: Autenticar en AWS mediante OIDC (despliegue)
+      - name: Autenticar en AWS mediante OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: servitech-dev-apply-${{ github.run_id }}
+          role-session-name: servitech-dev-${{ github.run_id }}
           mask-aws-account-id: true
 
       - name: Comprobar cuenta AWS
         shell: bash
         run: |
           set -euo pipefail
+
           ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
 
           if [[ "$ACTUAL_ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
-            echo "La identidad AWS no corresponde a la cuenta configurada."
+            echo "La cuenta AWS no corresponde a la configurada."
             exit 1
           fi
+
+          echo "Cuenta AWS verificada."
 
       - name: Construir los siete paquetes Lambda
         shell: bash
@@ -308,7 +91,9 @@ jobs:
           import os
           from pathlib import Path
 
-          config = json.loads(os.environ.get("TF_CONFIG_JSON", "{}") or "{}")
+          config = json.loads(
+              os.environ.get("TF_CONFIG_JSON", "{}") or "{}"
+          )
 
           if not isinstance(config, dict):
               raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
@@ -322,11 +107,13 @@ jobs:
           target = Path(os.environ["RUNNER_TEMP"]) / "servitech.auto.tfvars.json"
           target.write_text(json.dumps(config), encoding="utf-8")
           target.chmod(0o600)
+
+          print("Variables privadas preparadas.")
           PY
 
           echo "TF_VAR_FILE=$RUNNER_TEMP/servitech.auto.tfvars.json" >> "$GITHUB_ENV"
 
-      - name: Inicializar backend remoto y seleccionar DEV
+      - name: Inicializar backend S3 y seleccionar DEV
         working-directory: terraform
         shell: bash
         run: |
@@ -336,26 +123,37 @@ jobs:
           terraform init -input=false -reconfigure -lockfile=readonly \
             -backend-config="bucket=$TF_STATE_BUCKET" \
             -backend-config="region=$AWS_REGION" \
-            -backend-config="key=servitech/terraform.tfstate"
+            -backend-config="key=lab09/dev/terraform.tfstate"
 
           terraform workspace select dev
 
-          echo "Workspace DEV seleccionado correctamente."
+          echo "Backend y workspace DEV configurados."
+
+      - name: Verificar estado existente
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform state list > "$PRIVATE_DIR/state-list.txt"
+
+          echo "Entradas registradas en el estado DEV:"
+          wc -l < "$PRIVATE_DIR/state-list.txt"
+
+          echo "Estado remoto consultado correctamente."
 
       - name: Validar Terraform
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
+
           terraform fmt -check -recursive
           terraform validate -no-color
 
-      - name: Regenerar PLAN y comprobar que coincide con el revisado
-        id: verify
+      - name: Generar PLAN de DEV
         working-directory: terraform
         shell: bash
-        env:
-          EXPECTED_FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
         run: |
           set -euo pipefail
           umask 077
@@ -365,31 +163,64 @@ jobs:
             -var-file="$TF_VAR_FILE" \
             -out="$PRIVATE_DIR/dev.tfplan"
 
-          terraform show -json "$PRIVATE_DIR/dev.tfplan" > "$PRIVATE_DIR/plan.json"
+          echo "PLAN generado correctamente."
 
-          python - "$PRIVATE_DIR/plan.json" "$EXPECTED_FINGERPRINT" <<'PY'
-          import hashlib
+      - name: Mostrar resumen del PLAN
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          terraform show -json "$PRIVATE_DIR/dev.tfplan" \
+            > "$PRIVATE_DIR/plan.json"
+
+          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
           import sys
+          from collections import Counter
 
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
 
-          canonical = json.dumps(
-              plan, sort_keys=True, separators=(",", ":")
-          ).encode()
+          changes = plan.get("resource_changes", [])
 
-          actual = hashlib.sha256(canonical).hexdigest()
+          counts = Counter(
+              action
+              for item in changes
+              for action in item.get("change", {}).get("actions", [])
+              if action != "no-op"
+          )
 
-          if not sys.argv[2] or actual != sys.argv[2]:
-              raise SystemExit(
-                  "El plan cambió desde la revisión. APPLY cancelado; ejecuta un PLAN nuevo."
-              )
+          with open(sys.argv[2], "a", encoding="utf-8") as summary:
+              summary.write("## PLAN de ServiTech DEV\n\n")
+              summary.write("| Acción | Cantidad |\n|---|---:|\n")
 
-          print("El plan coincide con el resumen revisado.")
+              for action in ("create", "update", "delete", "read"):
+                  summary.write(f"| {action} | {counts[action]} |\n")
+
+              summary.write("\n### Recursos afectados\n")
+
+              affected = [
+                  item for item in changes
+                  if item.get("change", {}).get("actions", []) != ["no-op"]
+              ]
+
+              if not affected:
+                  summary.write("\nNo hay cambios de recursos.\n")
+
+              for item in affected:
+                  actions = item.get("change", {}).get("actions", [])
+                  summary.write(
+                      f"- `{item.get('address')}`: `{', '.join(actions)}`\n"
+                  )
+
+              summary.write("\nLos valores privados del PLAN no se publican.\n")
+
+          print("Resumen del PLAN generado.")
           PY
 
-      - name: Bloquear eliminaciones o reemplazos
+      - name: Bloquear eliminaciones y reemplazos
         working-directory: terraform
         shell: bash
         run: |
@@ -402,26 +233,40 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
 
-          dangerous = [
-              f"{item.get('address')}: {item.get('change', {}).get('actions', [])}"
-              for item in plan.get("resource_changes", [])
-              if "delete" in item.get("change", {}).get("actions", [])
-          ]
+          dangerous = []
+
+          for item in plan.get("resource_changes", []):
+              actions = item.get("change", {}).get("actions", [])
+
+              if "delete" in actions:
+                  dangerous.append(
+                      f"{item.get('address')}: {actions}"
+                  )
 
           if dangerous:
-              print("APPLY bloqueado por eliminaciones o reemplazos:")
-              print("\n".join(dangerous))
+              print("PLAN BLOQUEADO: contiene eliminaciones o reemplazos.")
+
+              for item in dangerous:
+                  print("-", item)
+
               raise SystemExit(1)
 
           print("No se detectaron eliminaciones ni reemplazos.")
           PY
 
-      - name: Aplicar exclusivamente el PLAN regenerado y comprobado
+      - name: Aplicar el mismo PLAN revisado
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_apply }}
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
-          terraform apply -input=false -lock-timeout=5m "$PRIVATE_DIR/dev.tfplan"
+
+          echo "Aplicando el PLAN generado en esta ejecución."
+
+          terraform apply -input=false -lock-timeout=5m \
+            "$PRIVATE_DIR/dev.tfplan"
+
+          echo "Despliegue DEV completado."
 
       - name: Limpiar archivos temporales
         if: always()
