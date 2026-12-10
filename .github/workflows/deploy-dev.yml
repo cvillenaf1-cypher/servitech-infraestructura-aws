@@ -117,7 +117,7 @@ jobs:
 
           log = Path(os.environ["TF_PRIVATE_LOG"]).read_text(encoding="utf-8", errors="replace")
           pattern = re.compile(
-              r"^\\s*(?:│\\s*)?(?:Error:|with\\s|on\\s)|"
+              r"^\s*(?:│\s*)?(?:Error:|with\s|on\s)|"
               r"AccessDenied|UnauthorizedOperation|AccessDeniedException|"
               r"InvalidClientTokenId|ExpiredToken|NoSuchEntity|"
               r"ResourceNotFoundException|ValidationError|Throttling|"
@@ -129,11 +129,11 @@ jobs:
 
           def redact(line):
               line = re.sub(r"arn:[A-Za-z0-9:/+=,.@_-]+", "[ARN]", line)
-              line = re.sub(r"\\b\\d{12}\\b", "[AWS_ACCOUNT]", line)
-              line = re.sub(r"\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b", "[AWS_KEY]", line)
+              line = re.sub(r"\b\d{12}\b", "[AWS_ACCOUNT]", line)
+              line = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[AWS_KEY]", line)
               line = re.sub(
-                  r"(?i)\\b(password|secret|token|authorization)\\b\\s*[:=]\\s*[^,\\s]+",
-                  r"\\1=[REDACTED]",
+                  r"(?i)\b(password|secret|token|authorization)\b\s*[:=]\s*[^,\s]+",
+                  r"\1=[REDACTED]",
                   line,
               )
               return line[:500]
