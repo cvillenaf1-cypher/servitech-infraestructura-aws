@@ -59,6 +59,34 @@ class PlanDiagnosticsTests(unittest.TestCase):
                               "Ultima fase observada: resumen de cambios"):
                     self.assertIn(label, output)
 
+    def test_invalid_variable_identifies_declared_name_without_exposing_value(self):
+        (self.config / "variables.tf").write_text(
+            'variable "api_stage_name" {\n  type = string\n}\n'
+            'variable "database_app_secret_arn" {\n  type = string\n}\n',
+            encoding="utf-8",
+        )
+        event = diagnostic(
+            "Invalid value for variable",
+            f"The given value is not suitable for var.api_stage_name declared at variables.tf:1,1-25: {SECRET}",
+            range={"filename": "environments/dev.tfvars", "start": {"line": 1}},
+        )
+        output = self.render(json.dumps(event))
+        self.assertIn("Invalid value for variable", output)
+        self.assertIn("Variable: api_stage_name", output)
+        self.assertIn("Declaracion de variable: variables.tf:1", output)
+        self.assertNotIn("database_app_secret_arn", output)
+        self.assertNotIn(SECRET, output)
+        self.assertNotIn("suitable for", output)
+
+    def test_unknown_variable_name_is_not_published(self):
+        output = self.render(json.dumps(diagnostic(
+            "Invalid value for variable",
+            f"The given value is not suitable for var.{SECRET}: {SECRET}",
+        )))
+        self.assertIn("Invalid value for variable", output)
+        self.assertNotIn("Variable:", output)
+        self.assertNotIn(SECRET, output)
+
     def test_services_and_sdk_error_codes(self):
         for service, operation, code in (
             ("EC2", "DescribeSubnets", "InvalidSubnetID.NotFound"),
