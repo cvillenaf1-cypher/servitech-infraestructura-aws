@@ -106,104 +106,20 @@ jobs:
         shell: bash
         run: |
           umask 077
+          plan_stderr=$(mktemp "$RUNNER_TEMP/terraform-plan-stderr.XXXXXXXX")
+          trap 'rm -f -- "$plan_stderr"' EXIT
           plan_status=0
           terraform plan -json -no-color -input=false -lock-timeout=5m \
             -var-file="environments/$TF_WORKSPACE.tfvars" \
-            -var-file="$TF_CONFIG_FILE" -out="$TF_PLAN_FILE" > "$TF_PRIVATE_LOG" 2>&1 || plan_status=$?
+            -var-file="$TF_CONFIG_FILE" -out="$TF_PLAN_FILE" > "$TF_PRIVATE_LOG" 2> "$plan_stderr" || plan_status=$?
           if (( plan_status != 0 )); then
             echo "terraform plan fallo (codigo de salida $plan_status)." >&2
             case "$plan_status" in
               126|127) echo 'El runner no pudo iniciar Terraform.' >&2 ;;
               137|139|143) echo 'El codigo indica una posible terminacion por senal.' >&2 ;;
             esac
-            python - "$TF_PRIVATE_LOG" <<'PY' 2>/dev/null || echo 'No se pudo analizar el registro privado.' >&2
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          ansi = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\x5c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
-          # Publicar solo etiquetas conocidas. Incluso summary, detail y address
-          # pueden contener credenciales, fragmentos de HCL o indices sensibles.
-          rules = (
-              (r"not authorized|access.?denied|unauthorizedoperation|explicit deny|identity-based policy", "IAM: permiso denegado"),
-              (r"credential|invalidclienttokenid|expiredtoken|signaturedoesnotmatch", "AWS: autenticacion o sesion"),
-              (r"state lock|ConditionalCheckFailedException", "Backend: bloqueo del estado"),
-              (r"\bbackend\b|remote state|state snapshot|load state|save state|refreshing state|existing workspaces", "Backend: acceso o configuracion del estado"),
-              (r"operation error|api error|aws provider", "Proveedor AWS: fallo de API"),
-              (r"plugin did not respond|failed to load plugin|plugin crashed|rpc error|panic:|fatal error:", "Ejecucion: fallo interno de Terraform o del plugin"),
-              (r"deadline exceeded|timed? ?out|connection refused|no such host", "Conexion: timeout, DNS o servicio inaccesible"),
-          )
-          known_messages = (
-              "AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "InvalidClientTokenId",
-              "ExpiredToken", "ExpiredTokenException", "NoSuchEntity", "NoSuchBucket", "NoSuchKey",
-              "ResourceNotFoundException", "ValidationError", "ValidationException", "Throttling",
-              "ThrottlingException", "RequestLimitExceeded", "Invalid index", "Unsupported attribute",
-              "Invalid value for input variable", "Missing required argument", "Unsupported argument",
-              "Reference to undeclared resource", "Invalid function argument", "Error in function call",
-              "Invalid for_each argument", "Invalid count argument", "Inconsistent conditional result types",
-          )
-          stages = {"version": "inicio", "refresh_start": "lectura de estado", "refresh_complete": "lectura de estado",
-                    "planned_change": "calculo de cambios", "change_summary": "resumen de cambios"}
-          files = {p.name for p in Path(".").glob("*.tf") if re.fullmatch(r"[\w-]+\.tf", p.name)}
-          reported = set()
-
-          def report(text, location="", structured=False):
-              text = " ".join(ansi.sub("", text).split())
-              labels = [label for pattern, label in rules if re.search(pattern, text, re.I)]
-              labels.extend(msg for msg in known_messages if re.search(r"\b" + re.escape(msg) + r"\b", text, re.I))
-              service = re.search(r"\boperation error (S3|STS|IAM|EC2|RDS|Lambda|DynamoDB|KMS|CloudWatch|CloudFront|Cognito Identity Provider):", text, re.I)
-              if service:
-                  labels.append("Servicio " + service[1].upper())
-              http = re.search(r"\bstatus\s*code:\s*([45][0-9]{2})\b", text, re.I)
-              if http:
-                  labels.append("HTTP " + http[1])
-              if not labels and (structured or re.match(r"^[│\s]*error:", text, re.I)):
-                  labels.append("Terraform: diagnostico sin clasificar")
-              if labels:
-                  message = "; ".join(labels) + location
-                  if message not in reported and len(reported) < 40:
-                      print(message)
-                      reported.add(message)
-
-          phase = "sin eventos de progreso"
-          saw_text = False
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
-              for raw in log:
-                  line = ansi.sub("", raw).strip()
-                  if not line:
-                      continue
-                  try:
-                      event = json.loads(line)
-                  except ValueError:
-                      saw_text = True
-                      report(line)  # stderr del proceso o del plugin, sin formato JSON
-                      continue
-                  if not isinstance(event, dict):
-                      continue
-                  kind = event.get("type")
-                  if not isinstance(kind, str):
-                      continue
-                  if kind in stages:
-                      phase = stages[kind]
-                  if kind != "diagnostic":
-                      if event.get("@level") == "error" and isinstance(event.get("@message"), str):
-                          report(event["@message"], structured=True)
-                      continue
-                  diag = event.get("diagnostic")
-                  if not isinstance(diag, dict) or diag.get("severity") != "error":
-                      continue
-                  location = ""
-                  source = diag.get("range")
-                  if isinstance(source, dict) and isinstance(source.get("start"), dict):
-                      filename, number = source.get("filename"), source["start"].get("line")
-                      if isinstance(filename, str) and filename in files and type(number) is int and 0 < number < 1_000_000:
-                          location = f" ({filename}:{number})"
-                  report(f"{diag.get('summary', '')} {diag.get('detail', '')}", location, structured=True)
-          print("Ultima fase observada: " + phase + ".")
-          if not reported:
-              print("Salida de ejecucion no estructurada." if saw_text else "El proceso no emitio un diagnostico de error.")
-          PY
+            python ../scripts/terraform_plan_diagnostics.py "$TF_PRIVATE_LOG" "$plan_stderr" 2>/dev/null ||
+              echo 'No se pudo analizar el registro privado.' >&2
             exit "$plan_status"
           fi
           terraform show -no-color -json "$TF_PLAN_FILE" > "$TF_PLAN_JSON" 2> "$TF_PRIVATE_LOG"
