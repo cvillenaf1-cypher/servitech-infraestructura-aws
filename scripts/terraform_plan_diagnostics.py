@@ -151,24 +151,28 @@ def config_context(directory):
     """Usar solo nombres estáticos declarados en la configuración de este root."""
     declarations = {}
     addresses = set()
+    variable_declarations = {}
     for path in directory.glob("*.tf"):
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.tf", path.name):
             continue
         declarations[path.name] = {}
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            match = re.fullmatch(r'(resource|data)\s+"([\w-]+)"\s+"([\w-]+)"\s*\{\s*', line, re.ASCII)
+            match = re.fullmatch(r'\s*(resource|data)\s+"([\w-]+)"\s+"([\w-]+)"\s*\{\s*', line, re.ASCII)
             if match:
                 address = ("data." if match[1] == "data" else "") + f"{match[2]}.{match[3]}"
                 addresses.add(address)
                 declarations[path.name][number] = address
-    return declarations, addresses
+            variable = re.fullmatch(r'\s*variable\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{\s*', line, re.ASCII)
+            if variable:
+                variable_declarations[variable[1]] = (path.name, number)
+    return declarations, addresses, variable_declarations
 
 
 def mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def context(event, diag, declarations, addresses, text):
+def context(event, diag, declarations, addresses, variable_declarations, text):
     fields = []
     source = mapping(diag.get("range"))
     filename = source.get("filename")
@@ -187,6 +191,17 @@ def context(event, diag, declarations, addresses, text):
         base = address.partition("[")[0]
         if base in addresses:
             fields.append("Recurso: " + base)
+
+    # El detalle puede mencionar var.nombre; solo se publica si ese nombre
+    # existe como declaración estática en este root Terraform.
+    seen_variables = set()
+    for match in re.finditer(r"\bvar\.([A-Za-z_][A-Za-z0-9_-]*)\b", text, re.ASCII):
+        name = match[1]
+        if name in variable_declarations and name not in seen_variables:
+            seen_variables.add(name)
+            variable_file, variable_line = variable_declarations[name]
+            fields.append("Variable: " + name)
+            fields.append(f"Declaracion de variable: {variable_file}:{variable_line}")
     return fields
 
 
@@ -242,7 +257,7 @@ def records(stream):
 
 
 def diagnose(streams, directory):
-    declarations, addresses = config_context(directory)
+    declarations, addresses, variable_declarations = config_context(directory)
     phase = "sin eventos de progreso"
     seen = set()
     for channel, stream in streams:
@@ -258,7 +273,7 @@ def diagnose(streams, directory):
                 origin = f"Evento JSON: {kind} (error)"
                 text = " ".join(s for s in (diag.get("summary"), diag.get("detail"), event.get("@message"))
                                 if isinstance(s, str))
-                fields = context(event, diag, declarations, addresses, text)
+                fields = context(event, diag, declarations, addresses, variable_declarations, text)
             elif isinstance(event, str):
                 origin = "Texto no estructurado: " + channel
                 text = event
