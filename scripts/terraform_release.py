@@ -26,6 +26,27 @@ def require(condition, message):
         raise ReleaseError(message)
 
 
+def validate_database_app_secret_arn(value, account_id, region, workspace):
+    """Validar el ARN del secreto sin imprimir ni transformar su valor."""
+    require(
+        value == value.strip(),
+        "DATABASE_APP_SECRET_ARN contiene espacios en blanco al inicio o al final; vuelve a guardar el secreto sin espacios.",
+    )
+    pattern = (
+        r"^arn:[^:]+:secretsmanager:"
+        + re.escape(region)
+        + ":"
+        + re.escape(account_id)
+        + r":secret:servitech-"
+        + re.escape(workspace)
+        + r"[-/].+-[A-Za-z0-9]{6}$"
+    )
+    require(
+        re.fullmatch(pattern, value) is not None,
+        "DATABASE_APP_SECRET_ARN no cumple el formato requerido para la cuenta, región y ambiente seleccionados.",
+    )
+
+
 def prepare():
     env = os.environ
     workspace = env["TF_WORKSPACE"]
@@ -45,18 +66,28 @@ def prepare():
             "El rol OIDC de esta operacion debe pertenecer a la cuenta principal.")
     require(env.get("AWS_REGION") and env.get("TF_STATE_BUCKET")
             and env.get("DATABASE_APP_SECRET_ARN"), "Faltan variables o secretos del ambiente.")
+    validate_database_app_secret_arn(
+        env["DATABASE_APP_SECRET_ARN"], env["AWS_ACCOUNT_ID"], env["AWS_REGION"], workspace
+    )
     if env["TF_OPERATION"] == "apply":
         require(re.fullmatch(r"[0-9a-f]{40}", env.get("REVIEWED_COMMIT", ""))
                 and env["REVIEWED_COMMIT"] == env["GITHUB_SHA"],
                 "El commit actual debe coincidir exactamente con el SHA revisado.")
         require(re.fullmatch(r"[0-9a-f]{64}", env.get("REVIEWED_DIGEST", "")),
                 "Falta la huella SHA256 del plan revisado.")
-    config = json.loads(env.get("TF_CONFIG_JSON") or "{}")
-    require(isinstance(config, dict) and not config.keys() - OPTIONAL_VARIABLES,
+    try:
+        config = json.loads(env.get("TF_CONFIG_JSON") or "{}")
+    except (TypeError, ValueError):
+        raise ReleaseError("TF_CONFIG_JSON debe contener un objeto JSON válido.") from None
+    require(isinstance(config, dict),
+            "TF_CONFIG_JSON debe contener un objeto JSON, no una lista ni un valor escalar.")
+    require(not config.keys() - OPTIONAL_VARIABLES,
             "TF_CONFIG_JSON contiene variables no admitidas; no puede sobrescribir cuenta, secreto, stage o proyecto.")
     logging = config.get("api_gateway_logging", {})
-    require(isinstance(logging, dict) and not logging.keys() - {"existing_cloudwatch_role_arn"},
-            "Solo se admite existing_cloudwatch_role_arn; DEV es el propietario regional.")
+    require(isinstance(logging, dict),
+            "TF_CONFIG_JSON.api_gateway_logging debe ser un objeto.")
+    require(not logging.keys() - {"existing_cloudwatch_role_arn"},
+            "TF_CONFIG_JSON.api_gateway_logging contiene claves no admitidas.")
     require(workspace != "prod" or logging.get("existing_cloudwatch_role_arn"),
             "PROD necesita el rol de logs regionales previamente configurado por DEV.")
     config["api_gateway_logging"] = dict(logging, manage_regional_account=workspace == "dev")
