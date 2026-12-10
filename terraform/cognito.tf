@@ -74,10 +74,10 @@ resource "aws_cognito_user_pool_client" "portal" {
   }
 
   # La rotación requiere cambiar el flujo de refresh del SDK.
-  refresh_token_rotation {
-    feature = "DISABLED"
-    retry_grace_period_seconds = 0
-  }
+ refresh_token_rotation {
+  feature                    = "DISABLED"
+  retry_grace_period_seconds = 0
+}
 
   read_attributes = [
     "sub",
