@@ -32,16 +32,6 @@ resource "aws_vpc_endpoint" "cognito_idp" {
   subnet_ids          = [aws_subnet.private_app_a.id, aws_subnet.private_app_b.id]
   security_group_ids  = [aws_security_group.cognito_endpoint.id]
 
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { AWS = aws_iam_role.lambda4_exec.arn }
-      Action    = ["cognito-idp:ListUsers", "cognito-idp:AdminGetUser"]
-      Resource  = aws_cognito_user_pool.servitech.arn
-    }]
-  })
-
   tags = {
     Name = "${local.name_prefix}-cognito-idp-endpoint"
   }
