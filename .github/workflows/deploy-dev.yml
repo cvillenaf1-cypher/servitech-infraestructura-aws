@@ -1,4 +1,13 @@
 name: ServiTech Deploy DEV y PROD
+# Generar una clave independiente por ambiente en una terminal privada (nunca en CI):
+# node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+# Configurar TF_PLAN_ENCRYPTION_KEY con el mismo valor en dev-plan y dev, y con
+# otro valor común en prod-plan y prod. No guardar las claves en archivos ni registros.
+# Desde development (DEV) o main (PROD): ejecutar plan, revisar el resumen y,
+# en el mismo SHA y ambiente, ejecutar apply con reviewed_commit, reviewed_digest
+# (binario) y reviewed_run_id.
+# Si el artefacto caduca o Terraform rechaza el estado, revisar un PLAN nuevo.
+run-name: Deploy ${{ inputs.environment }} / ${{ inputs.operation }}
 
 on:
   workflow_dispatch:
@@ -19,6 +28,9 @@ on:
       reviewed_digest:
         description: SHA256 del plan revisado (obligatorio para apply)
         type: string
+      reviewed_run_id:
+        description: ID de la ejecución PLAN revisada (obligatorio para apply)
+        type: string
 
 permissions:
   contents: read
@@ -28,14 +40,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  plan:
+    if: inputs.operation == 'plan'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    environment: ${{ inputs.operation == 'plan' && format('{0}-plan', inputs.environment) || inputs.environment }}
+    environment: ${{ format('{0}-plan', inputs.environment) }}
     permissions:
       contents: read
       id-token: write
-    env:
+    env: &release_env
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
       TF_WORKSPACE: ${{ inputs.environment }}
@@ -43,40 +56,53 @@ jobs:
       OIDC_ENVIRONMENT: ${{ inputs.operation == 'plan' && format('{0}-plan', inputs.environment) || inputs.environment }}
       REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
       REVIEWED_DIGEST: ${{ inputs.reviewed_digest }}
+      REVIEWED_RUN_ID: ${{ inputs.reviewed_run_id }}
+      PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
       DEPLOYMENT_READY: ${{ vars.DEPLOYMENT_READY }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-      DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
-      TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
       AWS_ROLE_ARN: ${{ secrets[inputs.operation == 'plan' && 'AWS_PLAN_ROLE_ARN' || 'AWS_DEPLOY_ROLE_ARN'] }}
       TF_LOG: "OFF"
 
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - &python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Preparar rutas temporales privadas
+      - &prepare
+        name: Preparar rutas privadas y comprobar rama, revision y preparacion administrativa
         shell: bash
+        env:
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
         run: |
+          umask 077
+          private=$(mktemp -d "$RUNNER_TEMP/servitech.XXXXXXXX")
+          export TF_CONFIG_FILE="$private/servitech.tfvars.json"
           {
-            echo "TF_PLAN_FILE=$RUNNER_TEMP/servitech.tfplan"
-            echo "TF_PLAN_JSON=$RUNNER_TEMP/servitech-plan.json"
-            echo "TF_CONFIG_FILE=$RUNNER_TEMP/servitech.tfvars.json"
-            echo "TF_PRIVATE_LOG=$RUNNER_TEMP/servitech-terraform.log"
+            echo "TF_PRIVATE_DIR=$private"
+            echo "TF_PLAN_FILE=$private/servitech.tfplan"
+            echo "TF_PLAN_JSON=$private/servitech-plan.json"
+            echo "TF_CONFIG_FILE=$TF_CONFIG_FILE"
+            echo "TF_PRIVATE_LOG=$private/servitech-terraform.log"
           } >> "$GITHUB_ENV"
-      - name: Comprobar rama, revision y preparacion administrativa
-        run: python scripts/terraform_release.py prepare
+          python scripts/terraform_release.py prepare
       - name: Construir siete paquetes Lambda
-        run: bash scripts/build_lambdas_ci.sh
-      - uses: hashicorp/setup-terraform@v4
+        run: |
+          umask 077
+          bash scripts/build_lambdas_ci.sh
+      - &terraform
+        uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.16.2"
           terraform_wrapper: false
-      - name: OIDC exclusivo del Environment y operacion seleccionados
+      - &credentials
+        name: OIDC exclusivo del Environment y operacion seleccionados
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
@@ -84,23 +110,36 @@ jobs:
           unset-current-credentials: true
           role-session-name: servitech-${{ inputs.environment }}-${{ inputs.operation }}-${{ github.run_id }}
           mask-aws-account-id: true
-      - name: Inicializar el backend existente sin migraciones
+      - &init
+        name: Inicializar el backend existente sin migraciones
         working-directory: terraform
         shell: bash
         run: |
           umask 077
+          if ! account=$(aws sts get-caller-identity --query Account --output text 2>"$TF_PRIVATE_LOG") ||
+             [[ "$account" != "$AWS_ACCOUNT_ID" ]]; then
+            echo 'No se pudo confirmar la cuenta AWS del rol asumido.' >&2
+            exit 1
+          fi
           if ! terraform init -input=false -reconfigure -lockfile=readonly \
             -backend-config="bucket=$TF_STATE_BUCKET" \
             -backend-config="region=$AWS_REGION" > "$TF_PRIVATE_LOG" 2>&1; then
             echo 'Init fallo; revisar backend y workspace por un canal administrativo privado.' >&2
             exit 1
           fi
-          test "$(terraform workspace show)" = "$TF_WORKSPACE"
-      - name: Validar configuracion
+          if ! workspace=$(terraform workspace show 2>"$TF_PRIVATE_LOG") || [[ "$workspace" != "$TF_WORKSPACE" ]]; then
+            echo 'El workspace activo no coincide con el solicitado.' >&2
+            exit 1
+          fi
+      - &validate
+        name: Validar configuracion
         working-directory: terraform
         run: |
           terraform fmt -check -recursive
-          terraform validate -no-color
+          if ! terraform validate -no-color > "$TF_PRIVATE_LOG" 2>&1; then
+            echo 'Fallo la validacion de la configuracion Terraform.' >&2
+            exit 1
+          fi
       - name: Preparar plan privado
         working-directory: terraform
         shell: bash
@@ -122,20 +161,96 @@ jobs:
               echo 'No se pudo analizar el registro privado.' >&2
             exit "$plan_status"
           fi
-          terraform show -no-color -json "$TF_PLAN_FILE" > "$TF_PLAN_JSON" 2> "$TF_PRIVATE_LOG"
-      - name: Resumir acciones y comprobar la huella revisada
-        run: python scripts/terraform_release.py review
+          terraform show -no-color -json "$TF_PLAN_FILE" > "$TF_PLAN_JSON" 2> "$TF_PRIVATE_LOG" || {
+            echo 'No se pudo revisar el plan privado.' >&2; exit 1;
+          }
+      - &review
+        name: Resumir acciones y comprobar la huella revisada
+        run: |
+          umask 077
+          python scripts/terraform_release.py review
+      - name: Cifrar el plan revisado y los siete ZIP
+        env:
+          TF_PLAN_ENCRYPTION_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+        run: python scripts/plan_artifact.py seal
+      - name: Publicar exclusivamente el paquete cifrado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.environment }}-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.TF_PRIVATE_DIR }}/reviewed.enc
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+      - &cleanup
+        name: Eliminar archivos privados del runner
+        if: always()
+        shell: bash
+        run: |
+          umask 077
+          case "${TF_PRIVATE_DIR:-}" in
+            "$RUNNER_TEMP"/servitech.????????) rm -rf -- "$TF_PRIVATE_DIR" ;;
+          esac
+          # Runner hospedado y checkout nuevo; build contiene solo los paquetes del job.
+          rm -f -- build/*.zip
+
+  apply:
+    if: inputs.operation == 'apply'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: ${{ inputs.environment }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env: *release_env
+    steps:
+      - *checkout
+      - *python
+      - *prepare
+      - name: Verificar procedencia, operacion y caducidad en GitHub
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/plan_artifact.py source
+      - name: Descargar el artefacto del PLAN verificado
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.reviewed_run_id }}
+          name: ${{ steps.source.outputs.name }}
+          path: ${{ env.TF_PRIVATE_DIR }}/download
+      - *terraform
+      - name: Autenticar y restaurar el plan y los siete ZIP
+        env:
+          TF_PLAN_ENCRYPTION_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+          PLAN_ATTEMPT: ${{ steps.source.outputs.attempt }}
+        run: python scripts/plan_artifact.py restore
+      - *credentials
+      - *init
+      - *validate
+      - name: Revisar el binario restaurado
+        working-directory: terraform
+        run: |
+          umask 077
+          terraform show -no-color -json "$TF_PLAN_FILE" > "$TF_PLAN_JSON" 2> "$TF_PRIVATE_LOG" || {
+            echo 'No se pudo revisar el plan restaurado.' >&2; exit 1;
+          }
+      - *review
+      - name: Confirmar que el mismo artefacto y PLAN siguen vigentes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ARTIFACT_ID: ${{ steps.source.outputs.artifact_id }}
+        run: python scripts/plan_artifact.py source
       - name: Aplicar exclusivamente el plan comprobado
-        if: inputs.operation == 'apply'
         working-directory: terraform
         shell: bash
         run: |
+          umask 077
+          trap 'rm -f -- "$TF_PLAN_FILE" "$TF_PLAN_JSON" "$TF_CONFIG_FILE" "$TF_PRIVATE_LOG"' EXIT
           if ! terraform apply -input=false -lock-timeout=5m "$TF_PLAN_FILE" > "$TF_PRIVATE_LOG" 2>&1; then
             echo 'Apply fallo; comprobar el estado mediante acceso administrativo privado antes de reintentar.' >&2
             exit 1
           fi
           echo 'Plan revisado aplicado.'
-      - name: Eliminar archivos privados del runner
-        if: always()
-        shell: bash
-        run: rm -f -- "$TF_PLAN_FILE" "$TF_PLAN_JSON" "$TF_CONFIG_FILE" "$TF_PRIVATE_LOG"
+      - *cleanup

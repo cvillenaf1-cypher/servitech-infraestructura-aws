@@ -1,4 +1,4 @@
-"""Guardas del despliegue manual; los planes y sus valores no salen del runner."""
+"""Guardas del despliegue manual; nunca publicar valores del plan."""
 
 import hashlib
 import hmac
@@ -47,12 +47,17 @@ def validate_database_app_secret_arn(value, account_id, region, workspace):
     )
 
 
+def release_branch():
+    branch = {"dev": "development", "prod": "main"}.get(os.environ["TF_WORKSPACE"])
+    require(branch is not None and os.environ["GITHUB_REF"] == f"refs/heads/{branch}",
+            "DEV exige development y PROD exige main; default esta bloqueado.")
+    return branch
+
+
 def prepare():
     env = os.environ
     workspace = env["TF_WORKSPACE"]
-    branch = {"dev": "development", "prod": "main"}.get(workspace)
-    require(branch is not None and env["GITHUB_REF"] == f"refs/heads/{branch}",
-            "DEV exige development y PROD exige main; default esta bloqueado.")
+    release_branch()
     require(env["TF_OPERATION"] in {"plan", "apply"}, "Operacion no admitida.")
     expected_environment = f"{workspace}-plan" if env["TF_OPERATION"] == "plan" else workspace
     require(env.get("OIDC_ENVIRONMENT") == expected_environment,
@@ -94,7 +99,7 @@ def prepare():
     config.update(primary_account_id=env["AWS_ACCOUNT_ID"], aws_region=env["AWS_REGION"],
                   database_app_secret_arn=env["DATABASE_APP_SECRET_ARN"])
     path = Path(env["TF_CONFIG_FILE"])
-    path.write_text(json.dumps(config), encoding="utf-8")
+    path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
     path.chmod(0o600)
 
 
@@ -111,13 +116,30 @@ def review(verify=False):
                    bucket=env["TF_STATE_BUCKET"], account=env["AWS_ACCOUNT_ID"],
                    region=env["AWS_REGION"], plan=plan)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if verify or env["TF_OPERATION"] == "apply":
+    if verify:
         require(env.get("REVIEWED_COMMIT") == env["GITHUB_SHA"]
                 and hmac.compare_digest(digest, env.get("REVIEWED_DIGEST", "")),
                 "El plan ha cambiado: ejecutar plan y repetir la revision antes de apply.")
     lines = [f"Commit: `{env['GITHUB_SHA']}`. Ambiente: `{env['TF_WORKSPACE']}`.",
-             f"Huella del plan privado: `{digest}`.", "",
-             "Solo tipos, nombres estaticos y acciones; sin valores ni indices.", ""]
+             f"Huella de la revisión JSON privada: `{digest}`."]
+    if not verify:
+        release_branch()
+        private = Path(env["TF_PRIVATE_DIR"])
+        with Path(env["TF_PLAN_FILE"]).open("rb") as stream:
+            binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if env["TF_OPERATION"] == "apply":
+            require(env["GITHUB_SHA"] == env["REVIEWED_COMMIT"]
+                    and hmac.compare_digest(env["REVIEWED_DIGEST"], binary_digest),
+                    "SHA256 del binario o commit revisado diferente.")
+            require((private / "review.sha256").read_text() == digest,
+                    "La revision JSON no coincide con la del PLAN autenticado.")
+            run_id = env["REVIEWED_RUN_ID"]
+        else:
+            (private / "review.sha256").write_text(digest)
+            run_id = env["GITHUB_RUN_ID"]
+        lines.extend([f"SHA256 del plan binario: `{binary_digest}`.", f"Run ID de PLAN: `{run_id}`."])
+    lines.extend(["",
+                  "Solo tipos, nombres estaticos y acciones; sin valores ni indices.", ""])
     allowed_actions = {"no-op", "create", "read", "update", "delete", "forget"}
     for change in plan.get("resource_changes", []):
         actions = change["change"]["actions"]
@@ -127,10 +149,10 @@ def review(verify=False):
             require(re.fullmatch(r"[A-Za-z0-9_.-]+", label), "Identificador no publicable.")
             lines.append(f"- `{label}`: {', '.join(actions)}")
     lines.extend(["", "Revisar tambien los valores del plan por acceso administrativo privado.",
-                  "Despues ejecutar apply con este SHA y huella; cualquier cambio exige otra revision.", ""])
+                  "Apply exige el commit, SHA256 binario y run ID revisados del mismo ambiente.", ""])
     with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
         summary.write("\n".join(lines))
-    print(f"Plan privado comprobado. SHA256: {digest}")
+    print("Plan privado comprobado; huellas disponibles en el resumen.")
 
 
 def normalize_identity(node):
