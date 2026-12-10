@@ -90,6 +90,8 @@ jobs:
             echo "TF_PLAN_JSON=$private/servitech-plan.json"
             echo "TF_CONFIG_FILE=$TF_CONFIG_FILE"
             echo "TF_PRIVATE_LOG=$private/servitech-terraform.log"
+            echo "TF_APPLY_STDOUT=$private/terraform-apply.stdout"
+            echo "TF_APPLY_STDERR=$private/terraform-apply.stderr"
           } >> "$GITHUB_ENV"
           python scripts/terraform_release.py prepare
       - name: Construir siete paquetes Lambda
@@ -247,10 +249,15 @@ jobs:
         shell: bash
         run: |
           umask 077
-          trap 'rm -f -- "$TF_PLAN_FILE" "$TF_PLAN_JSON" "$TF_CONFIG_FILE" "$TF_PRIVATE_LOG"' EXIT
-          if ! terraform apply -input=false -lock-timeout=5m "$TF_PLAN_FILE" > "$TF_PRIVATE_LOG" 2>&1; then
-            echo 'Apply fallo; comprobar el estado mediante acceso administrativo privado antes de reintentar.' >&2
-            exit 1
+          trap 'rm -f -- "$TF_PLAN_FILE" "$TF_PLAN_JSON" "$TF_CONFIG_FILE" "$TF_PRIVATE_LOG" "$TF_APPLY_STDOUT" "$TF_APPLY_STDERR"' EXIT
+          apply_status=0
+          terraform apply -input=false -lock-timeout=5m "$TF_PLAN_FILE" > "$TF_APPLY_STDOUT" 2> "$TF_APPLY_STDERR" || apply_status=$?
+          if (( apply_status != 0 )); then
+            echo "Apply fallo (codigo de salida $apply_status). Diagnostico seguro:"
+            python ../scripts/terraform_plan_diagnostics.py "$TF_APPLY_STDOUT" "$TF_APPLY_STDERR" || \
+              echo 'No se pudo clasificar el error; los registros privados se eliminaran.' >&2
+            echo 'No reintentar hasta comprobar el estado mediante acceso administrativo privado.' >&2
+            exit "$apply_status"
           fi
           echo 'Plan revisado aplicado.'
       - *cleanup

@@ -204,3 +204,56 @@ terraform() {
             else:
                 self.assertEqual(output, "")
                 self.assertEqual((self.config / "plan.json").read_text(), "private plan")
+
+
+    def test_apply_failure_emits_only_safe_diagnostics_and_preserves_exit_status(self):
+        workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
+        marker = "      - name: Aplicar exclusivamente el plan comprobado\\n"
+        self.assertIn(marker, workflow)
+        step = workflow.split(marker, 1)[1].split("\\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\\n", 1)[1])
+        (self.root / "scripts").mkdir()
+        shutil.copy(diagnostics.__file__, self.root / "scripts")
+        terraform = self.root / "bin" / "terraform"
+        terraform.write_text(
+            "#!/usr/bin/env bash\\n"
+            "printf '%s\\\\n' 'Error: creating VPC: operation error EC2: CreateVpc, Status Code: 400, api error InvalidParameterValue: "
+            + SECRET
+            + "'\\n"
+            "printf '%s\\\\n' 'private stderr "
+            + SECRET
+            + "' >&2\\n"
+            "exit 23\\n",
+            encoding="utf-8",
+            newline="\\n",
+        )
+        terraform.chmod(0o700)
+        env = dict(
+            os.environ,
+            PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"],
+            TF_PLAN_FILE=str(self.root / "servitech.tfplan"),
+            TF_PLAN_JSON=str(self.root / "servitech-plan.json"),
+            TF_CONFIG_FILE=str(self.root / "servitech.tfvars.json"),
+            TF_PRIVATE_LOG=str(self.root / "servitech-terraform.log"),
+            TF_APPLY_STDOUT=str(self.root / "terraform-apply.stdout"),
+            TF_APPLY_STDERR=str(self.root / "terraform-apply.stderr"),
+        )
+        for key in ("TF_PLAN_FILE", "TF_PLAN_JSON", "TF_CONFIG_FILE", "TF_PRIVATE_LOG"):
+            Path(env[key]).write_text("private", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", script],
+            cwd=self.config,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 23, output)
+        self.assertIn("Apply fallo (codigo de salida 23)", output)
+        self.assertIn("Proveedor AWS: fallo de API", output)
+        self.assertIn("Servicio: EC2", output)
+        self.assertIn("Codigo AWS: InvalidParameterValue", output)
+        self.assertNotIn(SECRET, output)
+        for key in ("TF_PLAN_FILE", "TF_PLAN_JSON", "TF_CONFIG_FILE", "TF_PRIVATE_LOG",
+                    "TF_APPLY_STDOUT", "TF_APPLY_STDERR"):
+            self.assertFalse(Path(env[key]).exists(), key)
