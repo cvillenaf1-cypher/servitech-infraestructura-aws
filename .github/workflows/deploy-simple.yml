@@ -1,6 +1,9 @@
 name: ServiTech - Despliegue simple DEV
 
 on:
+  push:
+    branches:
+      - development
   workflow_dispatch:
     inputs:
       confirm_apply:
@@ -176,7 +179,7 @@ jobs:
   apply:
     name: Aplicar PLAN revisado en DEV
     needs: plan
-    if: ${{ inputs.confirm_apply }}
+    if: ${{ github.event_name == 'push' || inputs.confirm_apply }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: dev
