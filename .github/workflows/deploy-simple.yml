@@ -249,7 +249,7 @@ jobs:
           PY
 
       - name: Aplicar automáticamente el mismo PLAN revisado
-        if: false
+        if: success()
         working-directory: terraform
         shell: bash
         run: |
