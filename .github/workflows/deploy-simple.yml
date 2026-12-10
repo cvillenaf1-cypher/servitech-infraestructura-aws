@@ -24,11 +24,11 @@ jobs:
     timeout-minutes: 90
     environment: dev-plan
     outputs:
-      fingerprint: ${ steps.plan.outputs.fingerprint }
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
     env:
-      AWS_REGION: ${ vars.AWS_REGION }
-      AWS_ACCOUNT_ID: ${ vars.AWS_ACCOUNT_ID }
-      TF_STATE_BUCKET: ${ vars.TF_STATE_BUCKET }
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       TF_WORKSPACE: dev
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
@@ -45,9 +45,9 @@ jobs:
       - name: Autenticar en AWS mediante OIDC (solo lectura)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${ secrets.AWS_PLAN_ROLE_ARN }
-          aws-region: ${ vars.AWS_REGION }
-          role-session-name: servitech-dev-plan-${ github.run_id }
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-plan-${{ github.run_id }}
           mask-aws-account-id: true
       - name: Comprobar cuenta AWS
         shell: bash
@@ -63,8 +63,8 @@ jobs:
       - name: Preparar variables privadas de Terraform
         shell: bash
         env:
-          TF_CONFIG_JSON: ${ secrets.TF_CONFIG_JSON }
-          DATABASE_APP_SECRET_ARN: ${ secrets.DATABASE_APP_SECRET_ARN }
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
         run: |
           set -euo pipefail
           umask 077
@@ -119,7 +119,7 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
           changes = plan.get("resource_changes", [])
-          canonical = json.dumps(changes, sort_keys=True, separators=(",", ":")).encode()
+          canonical = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
           fingerprint = hashlib.sha256(canonical).hexdigest()
           counts = Counter(
               action for item in changes
@@ -176,14 +176,14 @@ jobs:
   apply:
     name: Aplicar PLAN revisado en DEV
     needs: plan
-    if: ${ inputs.confirm_apply }
+    if: ${{ inputs.confirm_apply }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: dev
     env:
-      AWS_REGION: ${ vars.AWS_REGION }
-      AWS_ACCOUNT_ID: ${ vars.AWS_ACCOUNT_ID }
-      TF_STATE_BUCKET: ${ vars.TF_STATE_BUCKET }
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       TF_WORKSPACE: dev
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
@@ -200,9 +200,9 @@ jobs:
       - name: Autenticar en AWS mediante OIDC (despliegue)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${ secrets.AWS_DEPLOY_ROLE_ARN }
-          aws-region: ${ vars.AWS_REGION }
-          role-session-name: servitech-dev-apply-${ github.run_id }
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-apply-${{ github.run_id }}
           mask-aws-account-id: true
       - name: Comprobar cuenta AWS
         shell: bash
@@ -218,8 +218,8 @@ jobs:
       - name: Preparar variables privadas de Terraform
         shell: bash
         env:
-          TF_CONFIG_JSON: ${ secrets.TF_CONFIG_JSON }
-          DATABASE_APP_SECRET_ARN: ${ secrets.DATABASE_APP_SECRET_ARN }
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
         run: |
           set -euo pipefail
           umask 077
@@ -261,7 +261,7 @@ jobs:
         working-directory: terraform
         shell: bash
         env:
-          EXPECTED_FINGERPRINT: ${ needs.plan.outputs.fingerprint }
+          EXPECTED_FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
         run: |
           set -euo pipefail
           umask 077
@@ -274,11 +274,7 @@ jobs:
           import hashlib, json, sys
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
-          canonical = json.dumps(
-              plan.get("resource_changes", []),
-              sort_keys=True,
-              separators=(",", ":"),
-          ).encode()
+          canonical = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
           actual = hashlib.sha256(canonical).hexdigest()
           if not sys.argv[2] or actual != sys.argv[2]:
               raise SystemExit("El plan cambió desde la revisión. APPLY cancelado; ejecuta un PLAN nuevo.")
