@@ -46,6 +46,20 @@ class TerraformReleasePrepareTests(unittest.TestCase):
         with patch.dict(os.environ, self.environment(secret_arn, config_json), clear=True):
             terraform_release.prepare()
 
+    def test_both_operations_require_the_environment_branch(self):
+        for workspace, branch, wrong_branch in (("dev", "development", "main"), ("prod", "main", "development")):
+            for operation in ("plan", "apply"):
+                with self.subTest(workspace=workspace, operation=operation):
+                    env = self.environment(VALID_SECRET_ARN.replace("-dev-", f"-{workspace}-"),
+                                           '{"api_gateway_logging":{"existing_cloudwatch_role_arn":"test-role"}}')
+                    env.update(TF_WORKSPACE=workspace, TF_OPERATION=operation, GITHUB_REF=f"refs/heads/{branch}",
+                               OIDC_ENVIRONMENT=f"{workspace}-plan" if operation == "plan" else workspace)
+                    with patch.dict(os.environ, env, clear=True):
+                        terraform_release.prepare()
+                        os.environ["GITHUB_REF"] = f"refs/heads/{wrong_branch}"
+                        with self.assertRaisesRegex(terraform_release.ReleaseError, "DEV exige development"):
+                            terraform_release.prepare()
+
     def test_valid_secret_arn_is_accepted_and_written_to_private_config(self):
         self.run_prepare()
         saved = json.loads(self.config_file.read_text(encoding="utf-8"))

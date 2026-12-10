@@ -168,7 +168,7 @@ class PlanDiagnosticsTests(unittest.TestCase):
     def test_workflow_preserves_exit_status_and_removes_private_stderr(self):
         # Ejecutar el cuerpo real de Bash con un sustituto local; sin Terraform ni AWS.
         workflow = (ROOT / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8")
-        step = workflow.split("      - name: Preparar plan privado\n", 1)[1].split("      - name:", 1)[0]
+        step = workflow.split("      - name: Preparar plan privado\n", 1)[1].split("\n      - ", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         (self.root / "scripts").mkdir()
         shutil.copy(diagnostics.__file__, self.root / "scripts")
