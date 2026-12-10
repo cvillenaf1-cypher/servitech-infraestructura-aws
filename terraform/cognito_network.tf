@@ -32,6 +32,9 @@ resource "aws_vpc_endpoint" "cognito_idp" {
   subnet_ids          = [aws_subnet.private_app_a.id, aws_subnet.private_app_b.id]
   security_group_ids  = [aws_security_group.cognito_endpoint.id]
 
+  # Se omite la política personalizada; AWS aplica la política predeterminada.
+  # El acceso sigue sujeto a IAM y al Security Group del endpoint.
+
   tags = {
     Name = "${local.name_prefix}-cognito-idp-endpoint"
   }
