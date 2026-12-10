@@ -109,7 +109,42 @@ jobs:
           if ! terraform plan -input=false -lock-timeout=5m \
             -var-file="environments/$TF_WORKSPACE.tfvars" \
             -var-file="$TF_CONFIG_FILE" -out="$TF_PLAN_FILE" > "$TF_PRIVATE_LOG" 2>&1; then
-            echo 'Plan fallo; no se publica su salida porque puede contener datos sensibles.' >&2
+            echo 'Plan fallo; se muestran solo diagnosticos filtrados, nunca el plan ni sus valores.' >&2
+            python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          log = Path(os.environ["TF_PRIVATE_LOG"]).read_text(encoding="utf-8", errors="replace")
+          pattern = re.compile(
+              r"^\\s*(?:│\\s*)?(?:Error:|with\\s|on\\s)|"
+              r"AccessDenied|UnauthorizedOperation|AccessDeniedException|"
+              r"InvalidClientTokenId|ExpiredToken|NoSuchEntity|"
+              r"ResourceNotFoundException|ValidationError|Throttling|"
+              r"RequestLimitExceeded|operation error|status code:|"
+              r"not authorized|no identity-based policy|"
+              r"Error acquiring the state lock",
+              re.IGNORECASE,
+          )
+
+          def redact(line):
+              line = re.sub(r"arn:[A-Za-z0-9:/+=,.@_-]+", "[ARN]", line)
+              line = re.sub(r"\\b\\d{12}\\b", "[AWS_ACCOUNT]", line)
+              line = re.sub(r"\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b", "[AWS_KEY]", line)
+              line = re.sub(
+                  r"(?i)\\b(password|secret|token|authorization)\\b\\s*[:=]\\s*[^,\\s]+",
+                  r"\\1=[REDACTED]",
+                  line,
+              )
+              return line[:500]
+
+          selected = [redact(line) for line in log.splitlines() if pattern.search(line)]
+          if selected:
+              for line in selected[:40]:
+                  print(line)
+          else:
+              print("No se encontraron diagnosticos reconocibles; el log completo permanece privado.")
+          PY
             exit 1
           fi
           terraform show -json "$TF_PLAN_FILE" > "$TF_PLAN_JSON" 2> "$TF_PRIVATE_LOG"
