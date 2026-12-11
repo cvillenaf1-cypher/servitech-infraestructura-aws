@@ -1,18 +1,275 @@
-name: ServiTech Retirada DEV (solo instrucciones)
+name: ServiTech - Destruir DEV
 
 on:
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: Escribe exactamente DESTROY-DEV para iniciar el proceso irreversible
+        required: true
+        type: string
 
 permissions:
   contents: read
+  id-token: write
+
+concurrency:
+  group: servitech-dev-deploy
+  cancel-in-progress: false
 
 jobs:
-  retirement:
-    if: github.ref == 'refs/heads/development'
+  destroy:
+    name: Preparar y destruir exclusivamente DEV
+    if: ${{ inputs.confirm == 'DESTROY-DEV' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev-destroy-approval
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
     steps:
-      - name: Informar del procedimiento administrativo
+      - name: Descargar repositorio
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Preparar Terraform y Python
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.2"
+          terraform_wrapper: false
+
+      - name: Autenticar en AWS mediante OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-destroy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Verificar cuenta y región
+        shell: bash
         run: |
-          echo 'Retirada automatica deshabilitada. Consultar README: Retirada coordinada.'
-          echo 'Conservar snapshots, datos, secretos y el rol regional utilizado por PROD.'
-          echo 'RDS y Cognito mantienen prevent_destroy literal; no se modifica ninguna proteccion.'
+          set -euo pipefail
+          ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+          [[ "$ACTUAL_ACCOUNT" == "$AWS_ACCOUNT_ID" ]] || {
+            echo "::error::La cuenta AWS no coincide con AWS_ACCOUNT_ID."
+            exit 1
+          }
+          [[ "$AWS_REGION" == "us-east-2" ]] || {
+            echo "::error::Región inesperada; se esperaba us-east-2."
+            exit 1
+          }
+          echo "Cuenta y región verificadas."
+
+      - name: Preparar variables privadas
+        shell: bash
+        env:
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          PRIVATE_DIR="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
+          echo "PRIVATE_DIR=$PRIVATE_DIR" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = json.loads(os.environ.get("TF_CONFIG_JSON", "{}") or "{}")
+          if not isinstance(config, dict):
+              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+          config.update({
+              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
+              "aws_region": os.environ["AWS_REGION"],
+              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
+              "allow_destroy_dev": True,
+          })
+          target = Path(os.environ["RUNNER_TEMP"]) / "servitech-destroy.auto.tfvars.json"
+          target.write_text(json.dumps(config), encoding="utf-8")
+          target.chmod(0o600)
+          PY
+          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech-destroy.auto.tfvars.json" >> "$GITHUB_ENV"
+
+      - name: Inicializar backend remoto y seleccionar DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset TF_WORKSPACE
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="key=lab09/dev/terraform.tfstate"
+          terraform workspace select dev
+          [[ "$(terraform workspace show)" == "dev" ]]
+          terraform state list > "$PRIVATE_DIR/state-list.txt"
+          test -s "$PRIVATE_DIR/state-list.txt"
+          echo "Recursos registrados en DEV: $(wc -l < "$PRIVATE_DIR/state-list.txt")"
+
+      - name: Validar Terraform
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive
+          terraform validate -no-color
+
+      - name: Preservar el singleton regional compartido con PROD
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          # DEV creó/posee históricamente este ajuste regional. No debe borrarse
+          # porque PROD reutiliza el mismo rol de CloudWatch Logs de API Gateway.
+          # Se retira del estado DEV sin destruir los recursos reales.
+          for address in \
+            'aws_api_gateway_account.regional_logs[0]' \
+            'aws_iam_role.regional_api_logs[0]' \
+            'aws_iam_role_policy_attachment.regional_api_logs[0]'; do
+            if terraform state list | grep -Fqx "$address"; then
+              terraform state rm -lock-timeout=5m "$address"
+            fi
+          done
+
+      - name: Desactivar protecciones de RDS y Cognito solo en DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform plan -input=false -lock-timeout=5m \
+            -var-file="environments/dev.tfvars" \
+            -var-file="$TF_VAR_FILE" \
+            -out="$PRIVATE_DIR/protection.tfplan"
+          terraform show -json "$PRIVATE_DIR/protection.tfplan" > "$PRIVATE_DIR/protection.json"
+          python - "$PRIVATE_DIR/protection.json" <<'PY'
+          import json, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          allowed = {"aws_db_instance.postgres", "aws_cognito_user_pool.servitech"}
+          unexpected = []
+          for item in plan.get("resource_changes", []):
+              actions = item.get("change", {}).get("actions", [])
+              if actions in (["no-op"], ["read"]):
+                  continue
+              if item.get("address") not in allowed or actions != ["update"]:
+                  unexpected.append(f"{item.get('address')}: {actions}")
+          if unexpected:
+              print("Bloqueado: cambios inesperados en el plan de preparación:")
+              print("\n".join(unexpected))
+              raise SystemExit(1)
+          print("Plan limitado a cambios in-place de protecciones RDS/Cognito.")
+          PY
+          terraform apply -input=false -lock-timeout=5m "$PRIVATE_DIR/protection.tfplan"
+
+      - name: Eliminar snapshots manuales RDS exclusivos de DEV
+        shell: bash
+        run: |
+          set -euo pipefail
+          DB_ID="servitech-dev-postgres"
+          mapfile -t SNAPSHOTS < <(
+            aws rds describe-db-snapshots --region "$AWS_REGION" \
+              --query "DBSnapshots[?DBInstanceIdentifier=='$DB_ID' && SnapshotType=='manual'].DBSnapshotIdentifier" \
+              --output text | tr '\t' '\n' | sed '/^$/d'
+          )
+          for snapshot in "${SNAPSHOTS[@]}"; do
+            if [[ "$snapshot" == servitech-dev-* ]]; then
+              echo "Eliminando snapshot manual DEV: $snapshot"
+              aws rds delete-db-snapshot --db-snapshot-identifier "$snapshot" --region "$AWS_REGION"
+            else
+              echo "::error::Snapshot fuera del prefijo DEV; se aborta: $snapshot"
+              exit 1
+            fi
+          done
+
+      - name: Generar y revisar plan de destrucción
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform plan -destroy -input=false -lock-timeout=5m \
+            -var-file="environments/dev.tfvars" \
+            -var-file="$TF_VAR_FILE" \
+            -out="$PRIVATE_DIR/destroy.tfplan"
+          terraform show -json "$PRIVATE_DIR/destroy.tfplan" > "$PRIVATE_DIR/destroy.json"
+          python - "$PRIVATE_DIR/destroy.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          changes = [
+              item for item in plan.get("resource_changes", [])
+              if "delete" in item.get("change", {}).get("actions", [])
+          ]
+          summary = open(sys.argv[2], "a", encoding="utf-8")
+          summary.write("## Plan de destrucción de ServiTech DEV\n\n")
+          summary.write(f"Recursos con acción de eliminación: **{len(changes)}**\n\n")
+          summary.write("### Inventario\n")
+          for item in changes:
+              summary.write(f"- `{item.get('address')}`\n")
+          summary.write("\nEl estado remoto S3 no se elimina. PROD no forma parte de este workspace.\n")
+          summary.close()
+          print(f"Plan generado: {len(changes)} recursos.")
+          PY
+
+      - name: Bloquear recursos compartidos o ajenos a DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$PRIVATE_DIR/destroy.json" <<'PY'
+          import json, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          protected = (
+              "aws_api_gateway_account.regional_logs",
+              "aws_iam_role.regional_api_logs",
+              "aws_iam_role_policy_attachment.regional_api_logs",
+          )
+          unexpected = []
+          for item in plan.get("resource_changes", []):
+              address = item.get("address", "")
+              actions = item.get("change", {}).get("actions", [])
+              if "delete" not in actions:
+                  continue
+              if address.startswith(protected):
+                  unexpected.append(f"recurso regional compartido: {address}")
+              if "servitech-prod" in address:
+                  unexpected.append(f"recurso PROD: {address}")
+          if unexpected:
+              print("PLAN BLOQUEADO:")
+              print("\n".join(unexpected))
+              raise SystemExit(1)
+          print("No se detectaron recursos regionales compartidos ni nombres PROD.")
+          PY
+
+      - name: Confirmación final explícita
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [[ "$CONFIRM" == "DESTROY-DEV" ]] || {
+            echo "::error::Confirmación no válida."
+            exit 1
+          }
+          echo "Confirmación DESTROY-DEV recibida."
+
+      - name: Ejecutar destrucción DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform apply -destroy -input=false -lock-timeout=5m "$PRIVATE_DIR/destroy.tfplan"
+          echo "Terraform terminó la destrucción de DEV."
+
+      - name: Limpiar archivos temporales
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
+            rm -rf -- "$PRIVATE_DIR"
+          fi
+          rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
