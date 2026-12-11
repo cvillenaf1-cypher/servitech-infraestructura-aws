@@ -1,4 +1,5 @@
 resource "aws_s3_bucket" "frontend" {
+  force_destroy = var.allow_destroy_dev
   bucket_prefix = "${local.name_prefix}-frontend-"
 
   tags = {
