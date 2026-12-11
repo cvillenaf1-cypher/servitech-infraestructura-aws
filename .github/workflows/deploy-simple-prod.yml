@@ -129,7 +129,8 @@ jobs:
     needs: ci_gate
     if: >-
       needs.ci_gate.result == 'success' &&
-      needs.ci_gate.outputs.should_deploy == 'true'
+      needs.ci_gate.outputs.should_deploy == 'true' &&
+      (needs.ci_gate.outputs.workspace == 'prod' || vars.DEPLOYMENT_READY == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ${{ needs.ci_gate.outputs.workspace }}
