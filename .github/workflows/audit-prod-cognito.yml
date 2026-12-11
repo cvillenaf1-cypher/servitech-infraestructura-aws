@@ -1,0 +1,205 @@
+name: ServiTech - Verificar Cognito PROD
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: servitech-prod-cognito-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    name: Verificación de Cognito y estado PROD
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+    steps:
+      - name: Comprobar que se ejecuta desde main
+        shell: bash
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - name: Descargar repositorio
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Preparar Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.2"
+          terraform_wrapper: false
+
+      - name: Autenticar en AWS mediante OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-prod-cognito-audit-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Verificar cuenta AWS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+          if [[ "$ACTUAL_ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
+            echo "La cuenta AWS no corresponde a PROD."
+            exit 1
+          fi
+          echo "Cuenta AWS PROD verificada."
+
+      - name: Inicializar backend y seleccionar workspace PROD existente
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset TF_WORKSPACE
+
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="key=lab09/dev/terraform.tfstate"
+
+          if ! terraform workspace list -no-color | sed -E 's/^[*[:space:]]+//' | grep -Fxq "prod"; then
+            echo "No existe el workspace PROD. No se creará desde esta auditoría."
+            exit 1
+          fi
+
+          terraform workspace select prod
+          echo "Workspace PROD seleccionado sin modificar el estado."
+
+      - name: Leer estado de Cognito sin modificarlo
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          STATE_FILE="$RUNNER_TEMP/prod-state.json"
+          terraform state pull > "$STATE_FILE"
+
+          python - "$STATE_FILE" "$GITHUB_ENV" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              state = json.load(stream)
+
+          matches = [
+              resource
+              for resource in state.get("resources", [])
+              if resource.get("mode") == "managed"
+              and resource.get("type") == "aws_cognito_user_pool_client"
+              and resource.get("name") == "portal"
+              and not resource.get("module")
+          ]
+
+          if len(matches) != 1:
+              raise SystemExit(
+                  "No se encontró exactamente un aws_cognito_user_pool_client.portal "
+                  "en el estado PROD."
+              )
+
+          instances = matches[0].get("instances", [])
+          if len(instances) != 1:
+              raise SystemExit(
+                  "El cliente portal no tiene exactamente una instancia en el estado."
+              )
+
+          instance = instances[0]
+          attrs = instance.get("attributes") or {}
+          client_id = attrs.get("id")
+          pool_id = attrs.get("user_pool_id")
+          client_name = attrs.get("name")
+          status = instance.get("status", "ready")
+
+          if not client_id or not pool_id or not client_name:
+              raise SystemExit("Faltan identificadores del cliente en el estado PROD.")
+
+          with open(sys.argv[2], "a", encoding="utf-8") as output:
+              output.write(f"CLIENT_ID={client_id}\n")
+              output.write(f"USER_POOL_ID={pool_id}\n")
+              output.write(f"STATE_STATUS={status}\n")
+              output.write(f"CLIENT_NAME={client_name}\n")
+
+          with open(sys.argv[3], "a", encoding="utf-8") as summary:
+              summary.write("## Estado de Cognito PROD\n\n")
+              summary.write(f"- Cliente: `{client_name}`\n")
+              summary.write(f"- Estado Terraform: **{status}**\n")
+              summary.write(f"- ID del User Pool: `{pool_id}`\n")
+              summary.write(f"- ID del cliente: `{client_id}`\n")
+
+          print(f"Cliente localizado en el estado. Estado Terraform: {status}.")
+          PY
+
+      - name: Consultar cliente existente en AWS Cognito
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          aws cognito-idp describe-user-pool-client \
+            --user-pool-id "$USER_POOL_ID" \
+            --client-id "$CLIENT_ID" \
+            --region "$AWS_REGION" \
+            --output json > "$RUNNER_TEMP/cognito-client.json"
+
+          python - "$RUNNER_TEMP/cognito-client.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import os
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              response = json.load(stream)
+
+          client = response.get("UserPoolClient") or {}
+          checks = {
+              "El cliente existe en AWS": bool(client.get("ClientId")),
+              "El ID coincide con el estado": client.get("ClientId") == os.environ["CLIENT_ID"],
+              "El User Pool coincide": client.get("UserPoolId") == os.environ["USER_POOL_ID"],
+              "El nombre coincide": client.get("ClientName") == os.environ["CLIENT_NAME"],
+              "No utiliza secreto": client.get("GenerateSecret") is False,
+              "La revocación de tokens está habilitada": client.get("EnableTokenRevocation") is True,
+          }
+
+          with open(sys.argv[2], "a", encoding="utf-8") as summary:
+              summary.write("\n## Verificación de Cognito en AWS\n\n")
+              for label, passed in checks.items():
+                  summary.write(f"- {'OK' if passed else 'REVISAR'}: {label}\n")
+
+              rotation = client.get("RefreshTokenRotation") or {}
+              summary.write(
+                  f"- Rotación de refresh token informada por AWS: "
+                  f"`{rotation.get('Feature', 'no informada')}`\n"
+              )
+
+          for label, passed in checks.items():
+              print(f"{'OK' if passed else 'REVISAR'}: {label}")
+
+          if not all(checks.values()):
+              raise SystemExit(
+                  "El cliente de AWS no coincide completamente con el estado. "
+                  "No se modificó nada."
+              )
+
+          print("El cliente existente coincide con las comprobaciones de identidad.")
+          PY
+
+      - name: Limpiar archivos temporales
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "$RUNNER_TEMP/prod-state.json"
+          rm -f -- "$RUNNER_TEMP/cognito-client.json"
