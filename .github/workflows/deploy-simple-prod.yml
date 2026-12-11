@@ -214,7 +214,7 @@ jobs:
           print("Resumen del PLAN generado.")
           PY
 
-      - name: Bloquear eliminaciones y reemplazos
+      - name: Bloquear eliminaciones y reemplazos no autorizados
         working-directory: terraform
         shell: bash
         run: |
@@ -228,24 +228,47 @@ jobs:
               plan = json.load(stream)
 
           dangerous = []
+          allowed_replacements = []
 
           for item in plan.get("resource_changes", []):
-              actions = item.get("change", {}).get("actions", [])
+              change = item.get("change", {})
+              actions = change.get("actions", [])
+              address = item.get("address", "")
 
-              if "delete" in actions:
-                  dangerous.append(
-                      f"{item.get('address')}: {actions}"
+              if "delete" not in actions:
+                  continue
+
+              before = change.get("before") or {}
+              after = change.get("after") or {}
+
+              safe_api_gateway_redeployment = (
+                  address == "aws_api_gateway_deployment.servitech"
+                  and actions == ["create", "delete"]
+                  and before.get("rest_api_id")
+                  and before.get("rest_api_id") == after.get("rest_api_id")
+              )
+
+              if safe_api_gateway_redeployment:
+                  allowed_replacements.append(
+                      f"{address}: create-before-destroy on the same REST API"
                   )
+              else:
+                  dangerous.append(f"{address}: {actions}")
+
+          if allowed_replacements:
+              print("Reemplazos controlados permitidos:")
+              for item in allowed_replacements:
+                  print("-", item)
 
           if dangerous:
-              print("PLAN BLOQUEADO: contiene eliminaciones o reemplazos.")
+              print("PLAN BLOQUEADO: contiene eliminaciones o reemplazos no autorizados.")
 
               for item in dangerous:
                   print("-", item)
 
               raise SystemExit(1)
 
-          print("No se detectaron eliminaciones ni reemplazos.")
+          print("No se detectaron eliminaciones ni reemplazos no autorizados.")
           PY
 
       - name: Aplicar automáticamente el mismo PLAN revisado

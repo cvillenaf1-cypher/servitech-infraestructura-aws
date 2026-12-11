@@ -152,6 +152,11 @@ resource "aws_api_gateway_gateway_response" "cors_errors" {
     "gatewayresponse.header.Access-Control-Allow-Headers" = "'Content-Type,Authorization'"
     "gatewayresponse.header.Access-Control-Allow-Methods" = "'GET,POST,PATCH,OPTIONS'"
   }
+
+  # Conserva el cuerpo JSON de errores que ya utiliza API Gateway en PROD.
+  response_templates = {
+    "application/json" = "{\"message\":$context.error.messageString}"
+  }
 }
 
 resource "aws_api_gateway_method" "options" {
