@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - ".github/workflows/destroy-dev.yml"
       - "scripts/destroy_dev.py"
+      - ".github/workflows/deploy-simple.yml"
 
   workflow_dispatch:
 
