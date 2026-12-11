@@ -91,7 +91,8 @@ def replace_once(path, old, new):
 
 def prepare():
     total = 0
-    for path in TF.rglob("*.tf"):
+    # Solo preparar el modulo raiz DEV; el root independiente backup-destination es de otra cuenta/workspace.
+    for path in TF.glob("*.tf"):
         text = path.read_text(encoding="utf-8")
         updated, count = re.subn(r"\bprevent_destroy\s*=\s*true\b", "prevent_destroy = false", text)
         if count:
