@@ -21,9 +21,9 @@ jobs:
       id-token: write
 
     env:
-      AWS_REGION: ${gh}{{ vars.AWS_REGION }}
-      AWS_ACCOUNT_ID: ${gh}{{ vars.AWS_ACCOUNT_ID }}
-      TF_STATE_BUCKET: ${gh}{{ vars.TF_STATE_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
 
     steps:
       - name: Comprobar que se ejecuta desde main
@@ -44,9 +44,9 @@ jobs:
       - name: Autenticar en AWS mediante OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${gh}{{ secrets.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${gh}{{ vars.AWS_REGION }}
-          role-session-name: servitech-prod-cognito-audit-${gh}{{ github.run_id }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-prod-cognito-audit-${{ github.run_id }}
           mask-aws-account-id: true
 
       - name: Verificar cuenta AWS
@@ -90,7 +90,7 @@ jobs:
           STATE_FILE="$RUNNER_TEMP/prod-state.json"
           terraform state pull > "$STATE_FILE"
 
-          python - "$STATE_FILE" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PY'
+          python - "$STATE_FILE" "$GITHUB_ENV" "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
           import sys
 
