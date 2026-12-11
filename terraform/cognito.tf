@@ -2,7 +2,7 @@
 # La conectividad PrivateLink y los consumidores se integran en otra fase.
 resource "aws_cognito_user_pool" "servitech" {
   name                = "${local.name_prefix}-usuarios"
-  deletion_protection = "ACTIVE"
+  deletion_protection = var.allow_destroy_dev ? "INACTIVE" : "ACTIVE"
   user_pool_tier      = "LITE"
 
   # Username administrativo para login; sub es la identidad de aplicación.
@@ -43,7 +43,7 @@ resource "aws_cognito_user_pool" "servitech" {
   # Se conservan los atributos estándar opcionales, sin redefinir su esquema.
   # El esquema propuesto de custom:sede_id se documenta en README.
   lifecycle {
-    prevent_destroy = true
+    prevent_destroy = !var.allow_destroy_dev
   }
 }
 
