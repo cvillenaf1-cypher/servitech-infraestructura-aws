@@ -33,9 +33,9 @@ class AuditError(Exception):
     pass
 
 
-def classify_backend_error(stderr):
-    """Clasifica errores comunes sin publicar texto de AWS/Terraform."""
-    message = stderr.decode("utf-8", errors="ignore").lower()
+def classify_backend_error(output):
+    """Clasifica errores de stdout y stderr sin publicar texto de AWS/Terraform."""
+    message = output.decode("utf-8", errors="ignore").lower()
     if any(token in message for token in ("accessdenied", "access denied", "403 forbidden", "status code: 403")):
         if "kms" in message or "decrypt" in message:
             return "Acceso denegado por permisos de descifrado KMS del estado."
@@ -64,7 +64,7 @@ def terraform(args, failure, *, capture=True, env=None):
     )
     if result.returncode:
         if args and args[0] == "init":
-            raise AuditError(f"{failure} {classify_backend_error(result.stderr)}")
+            raise AuditError(f"{failure} {classify_backend_error(result.stdout + b"\\n" + result.stderr)}")
         raise AuditError(failure)
     return result.stdout
 
@@ -122,7 +122,7 @@ def audit():
     terraform_env.pop("TF_WORKSPACE", None)
     terraform(["init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
                f"-backend-config=bucket={bucket}", f"-backend-config=region={region}"],
-              "No se pudo inicializar el backend DEV.", capture=False, env=terraform_env)
+              "No se pudo inicializar el backend DEV.", capture=True, env=terraform_env)
     terraform(["workspace", "select", "dev"], "No se pudo seleccionar el workspace DEV.", env=terraform_env)
     if terraform(["workspace", "show"], "No se pudo consultar el workspace DEV.", env=terraform_env).strip() != b"dev":
         raise AuditError("El workspace activo no es DEV.")
