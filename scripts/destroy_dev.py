@@ -134,12 +134,12 @@ def plan_changes(plan_json):
     return deleted
 
 
-def context():
+def context(run_id=None, attempt=None, commit=None):
     return {
         "repository": os.environ["GITHUB_REPOSITORY"],
-        "commit": os.environ["GITHUB_SHA"],
-        "run_id": os.environ["GITHUB_RUN_ID"],
-        "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        "commit": commit or os.environ["GITHUB_SHA"],
+        "run_id": run_id or os.environ["GITHUB_RUN_ID"],
+        "attempt": attempt or os.environ["GITHUB_RUN_ATTEMPT"],
         "branch": "development",
         "workspace": "dev",
         "account": os.environ["AWS_ACCOUNT_ID"],
@@ -245,7 +245,12 @@ def restore():
                           ["build/" + name + ".zip" for name in PACKAGES])
         require(sorted(archive.namelist()) == expected, "El paquete tiene archivos faltantes o inesperados.")
         manifest = json.loads(archive.read("manifest.json"))
-        for key, value in context().items():
+        reviewed_context = context(
+            run_id=os.environ["REVIEWED_RUN_ID"],
+            attempt=os.environ["PLAN_ATTEMPT"],
+            commit=os.environ["REVIEWED_COMMIT"],
+        )
+        for key, value in reviewed_context.items():
             require(manifest.get(key) == value, f"El contexto del plan cambio: {key}.")
         require(manifest.get("shared_addresses") == sorted(SHARED),
                 "El plan no conserva los recursos regionales compartidos.")
