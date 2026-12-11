@@ -162,7 +162,7 @@ jobs:
   deploy:
     name: PLAN y despliegue ${{ needs.ci_gate.outputs.workspace }}
     needs: ci_gate
-    if: needs.ci_gate.result == 'success' && needs.ci_gate.outputs.should_deploy == 'true'
+    if: needs.ci_gate.result == 'success' && needs.ci_gate.outputs.should_deploy == 'true' && vars.DEPLOYMENT_READY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ${{ needs.ci_gate.outputs.workspace }}
