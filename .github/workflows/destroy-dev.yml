@@ -168,6 +168,70 @@ jobs:
               encoding="utf-8",
           )
 
+          # API Gateway account y su rol CloudWatch son singletons regionales compartidos.
+          # Se desvinculan del estado temporal sin destruirlos.
+          monitoring = root / "monitoring.tf"
+          text = monitoring.read_text(encoding="utf-8")
+
+          def remove_resource(source, resource_type, resource_name):
+              pattern = re.compile(
+                  rf'(?m)^resource "{re.escape(resource_type)}" "{re.escape(resource_name)}" \\{{'
+              )
+              match = pattern.search(source)
+              if not match:
+                  raise SystemExit(f"No se encontró resource {resource_type}.{resource_name}.")
+              start = match.start()
+              brace_start = source.find("{", match.start())
+              depth = 0
+              in_string = False
+              escaped = False
+              for index in range(brace_start, len(source)):
+                  char = source[index]
+                  if in_string:
+                      if escaped:
+                          escaped = False
+                      elif char == "\\\\":
+                          escaped = True
+                      elif char == '"':
+                          in_string = False
+                      continue
+                  if char == '"':
+                      in_string = True
+                  elif char == "{":
+                      depth += 1
+                  elif char == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end = index + 1
+                          while end < len(source) and source[end] in "\\r\\n":
+                              end += 1
+                          return source[:start] + source[end:]
+              raise SystemExit(f"Bloque Terraform sin cerrar: {resource_type}.{resource_name}")
+
+          for resource_type, resource_name in (
+              ("aws_api_gateway_account", "regional_logs"),
+              ("aws_iam_role", "regional_api_logs"),
+              ("aws_iam_role_policy_attachment", "regional_api_logs"),
+          ):
+              text = remove_resource(text, resource_type, resource_name)
+              text += (
+                  f'\\nremoved {{\\n  from = {resource_type}.{resource_name}\\n'
+                  '  lifecycle { destroy = false }\\n}\\n'
+              )
+          monitoring.write_text(text, encoding="utf-8")
+
+          # Quitar la dependencia explícita del singleton preservado en el stage.
+          api = root / "api.tf"
+          api_text = api.read_text(encoding="utf-8")
+          api_text, dependency_count = re.subn(
+              r'(?m)^\\s*depends_on = \\[aws_api_gateway_account\\.regional_logs\\]\\s*\\n',
+              '',
+              api_text,
+          )
+          if dependency_count != 1:
+              raise SystemExit("No se encontró exactamente la dependencia del singleton API Gateway.")
+          api.write_text(api_text, encoding="utf-8")
+
           for filename in ("frontend.tf", "storage.tf"):
               path = root / filename
               text = path.read_text(encoding="utf-8")
@@ -196,7 +260,8 @@ jobs:
           unset TF_WORKSPACE
           terraform init -input=false -reconfigure -lockfile=readonly \
             -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="region=$AWS_REGION"
+            -backend-config="region=$AWS_REGION" \\
+            -backend-config="key=lab09/dev/terraform.tfstate"
           terraform workspace select dev
           [[ "$(terraform workspace show)" == "dev" ]] || {
             echo "Workspace distinto de dev. Abortando." >&2
