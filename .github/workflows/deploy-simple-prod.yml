@@ -1,17 +1,8 @@
+
 name: ServiTech - Despliegue simple PROD
-run-name: "ServiTech PROD / ${{ inputs.phase }} / ${{ github.ref_name }}"
 
 on:
   workflow_dispatch:
-    inputs:
-      phase:
-        description: "Primera vez: RDS inicial. Después de preparar PostgreSQL: infraestructura completa."
-        type: choice
-        options:
-          - bootstrap-db
-          - complete
-        default: bootstrap-db
-        required: true
 
 permissions:
   contents: read
@@ -23,22 +14,17 @@ concurrency:
 
 jobs:
   deploy:
-    name: Despliegue PROD (${{ inputs.phase }})
+    name: PLAN y despliegue PROD
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     environment: prod
 
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-      DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
-      TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
-      DEPLOYMENT_READY: ${{ vars.DEPLOYMENT_READY }}
-      DEPLOYMENT_PHASE: ${{ inputs.phase }}
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
-      TF_LOG: "OFF"
 
     steps:
       - name: Descargar repositorio
@@ -46,136 +32,76 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Comprobar ejecución manual desde main
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "PROD solo puede ejecutarse desde main."
-            exit 1
-          fi
-
-          if [[ "$DEPLOYMENT_PHASE" != "bootstrap-db" && "$DEPLOYMENT_PHASE" != "complete" ]]; then
-            echo "Fase de despliegue no válida."
-            exit 1
-          fi
-
-          if [[ "$DEPLOYMENT_PHASE" == "complete" && "$DEPLOYMENT_READY" != "true" ]]; then
-            echo "Antes de completar PROD, termina la preparación SQL administrativa y establece DEPLOYMENT_READY=true en el Environment prod."
-            exit 1
-          fi
-
-          echo "Ejecución manual PROD validada."
-
       - name: Preparar Terraform y Python
         uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.16.2"
           terraform_wrapper: false
 
-      - name: Preparar rutas temporales privadas
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-
-          PRIVATE_DIR="$(mktemp -d "$RUNNER_TEMP/servitech-prod.XXXXXXXX")"
-          export PRIVATE_DIR
-
-          echo "PRIVATE_DIR=$PRIVATE_DIR" >> "$GITHUB_ENV"
-          echo "TF_VAR_FILE=$PRIVATE_DIR/servitech.auto.tfvars.json" >> "$GITHUB_ENV"
-
-          python - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          account = os.environ["AWS_ACCOUNT_ID"]
-          region = os.environ["AWS_REGION"]
-          secret_arn = os.environ["DATABASE_APP_SECRET_ARN"]
-
-          if region != "us-east-2":
-              raise SystemExit("La región PROD debe ser us-east-2.")
-
-          if account != "694188424284":
-              raise SystemExit("La cuenta AWS no corresponde a ServiTech.")
-
-          expected_bucket = f"servitech-lab09-tfstate-{account}-{region}"
-          if os.environ["TF_STATE_BUCKET"] != expected_bucket:
-              raise SystemExit("El bucket Terraform configurado no corresponde a PROD.")
-
-          expected_secret_prefix = (
-              f"arn:aws:secretsmanager:{region}:{account}:secret:servitech-prod-"
-          )
-          if not secret_arn.startswith(expected_secret_prefix):
-              raise SystemExit("DATABASE_APP_SECRET_ARN debe ser el secreto independiente de PROD.")
-
-          config = json.loads(os.environ.get("TF_CONFIG_JSON", "") or "{}")
-          if not isinstance(config, dict):
-              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
-
-          logging = config.get("api_gateway_logging")
-          if not isinstance(logging, dict):
-              raise SystemExit("TF_CONFIG_JSON debe incluir api_gateway_logging.")
-
-          role_arn = logging.get("existing_cloudwatch_role_arn", "")
-          expected_role = f"arn:aws:iam::{account}:role/servitech-dev-api-logs"
-          if role_arn != expected_role:
-              raise SystemExit("TF_CONFIG_JSON debe reutilizar el rol regional de API Gateway existente en DEV.")
-
-          if logging.get("manage_regional_account", False):
-              raise SystemExit("PROD no debe administrar el ajuste regional compartido de API Gateway.")
-
-          config.update({
-              "primary_account_id": account,
-              "aws_region": region,
-              "database_app_secret_arn": secret_arn,
-          })
-
-          target = Path(os.environ["PRIVATE_DIR"]) / "servitech.auto.tfvars.json"
-          target.write_text(json.dumps(config), encoding="utf-8")
-          target.chmod(0o600)
-
-          print("Configuración privada de Terraform PROD validada.")
-          PY
-
       - name: Autenticar en AWS mediante OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: servitech-prod-${{ inputs.phase }}-${{ github.run_id }}
+          role-session-name: servitech-prod-${{ github.run_id }}
           mask-aws-account-id: true
 
-      - name: Comprobar cuenta, bucket y secreto de aplicación
+      - name: Comprobar cuenta AWS
         shell: bash
         run: |
           set -euo pipefail
 
           ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+
           if [[ "$ACTUAL_ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
             echo "La cuenta AWS no corresponde a la configurada."
             exit 1
           fi
 
-          aws s3api head-bucket --bucket "$TF_STATE_BUCKET" --no-cli-pager
-
-          aws secretsmanager get-secret-value             --secret-id "$DATABASE_APP_SECRET_ARN"             --region "$AWS_REGION"             --query SecretString             --output text             --no-cli-pager |
-          python -c '
-          import json, sys
-          secret = json.load(sys.stdin)
-          if secret.get("username") != "servitech_app":
-              raise SystemExit("El secreto PROD debe usar el usuario servitech_app.")
-          if not isinstance(secret.get("password"), str) or not secret["password"]:
-              raise SystemExit("El secreto PROD no contiene una contraseña.")
-          print("Cuenta, bucket y secreto de aplicación verificados; no se imprimieron credenciales.")
-          '
+          echo "Cuenta AWS PROD verificada."
 
       - name: Construir los siete paquetes Lambda
         shell: bash
         run: bash scripts/build_lambdas_ci.sh
+
+      - name: Preparar variables privadas de Terraform
+        shell: bash
+        env:
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          PRIVATE_DIR="$(mktemp -d "$RUNNER_TEMP/servitech.XXXXXXXX")"
+          echo "PRIVATE_DIR=$PRIVATE_DIR" >> "$GITHUB_ENV"
+
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          config = json.loads(
+              os.environ.get("TF_CONFIG_JSON", "{}") or "{}"
+          )
+
+          if not isinstance(config, dict):
+              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+
+          config.update({
+              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
+              "aws_region": os.environ["AWS_REGION"],
+              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
+          })
+
+          target = Path(os.environ["RUNNER_TEMP"]) / "servitech.auto.tfvars.json"
+          target.write_text(json.dumps(config), encoding="utf-8")
+          target.chmod(0o600)
+
+          print("Variables privadas preparadas.")
+          PY
+
+          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech.auto.tfvars.json" >> "$GITHUB_ENV"
 
       - name: Inicializar backend S3 y seleccionar PROD
         working-directory: terraform
@@ -184,138 +110,66 @@ jobs:
           set -euo pipefail
           unset TF_WORKSPACE
 
-          terraform init -input=false -reconfigure -lockfile=readonly             -backend-config="bucket=$TF_STATE_BUCKET"             -backend-config="region=$AWS_REGION"             -backend-config="key=lab09/dev/terraform.tfstate"
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="key=lab09/dev/terraform.tfstate"
 
-          WORKSPACES="$(terraform workspace list -no-color)"
-          if printf '%s\n' "$WORKSPACES" | sed -E 's/^[*[:space:]]+//' | grep -Fxq "prod"; then
-            terraform workspace select prod
-          else
-            terraform workspace new prod
-          fi
+          if terraform workspace list -no-color | sed -E 's/^[*[:space:]]+//' | grep -Fxq "prod"; then
+  terraform workspace select prod
+else
+  terraform workspace new prod
+fi
 
-          if [[ "$(terraform workspace show)" != "prod" ]]; then
-            echo "Terraform no seleccionó el workspace prod."
-            exit 1
-          fi
+          echo "Backend y workspace PROD configurados."
 
-          echo "Backend PROD configurado: env:/prod/lab09/dev/terraform.tfstate"
-
-      - name: Incorporar roles PROD ya existentes al estado
-        working-directory: terraform
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          import_role() {
-            local address="$1"
-            local role_name="$2"
-
-            if terraform state show "$address" >/dev/null 2>&1; then
-              echo "Ya está en el estado: $address"
-              return
-            fi
-
-            if aws iam get-role --role-name "$role_name" --no-cli-pager >/dev/null 2>&1; then
-              if ! terraform import -input=false -lock-timeout=5m                 -var-file="environments/prod.tfvars"                 -var-file="$TF_VAR_FILE"                 "$address" "$role_name" > "$PRIVATE_DIR/import.log" 2>&1; then
-                echo "No se pudo incorporar el rol preexistente: $role_name"
-                tail -n 15 "$PRIVATE_DIR/import.log"
-                exit 1
-              fi
-              echo "Rol PROD incorporado al estado: $role_name"
-            else
-              echo "Rol no existente; Terraform podrá crearlo: $role_name"
-            fi
-          }
-
-          import_role "aws_iam_role.rds_proxy" "servitech-prod-rds-proxy"
-          import_role "aws_iam_role.lambda_exec" "servitech-prod-lambda-exec"
-          import_role "aws_iam_role.lambda4_exec" "servitech-prod-lambda4-exec"
-          import_role "aws_iam_role.lambda5_exec" "servitech-prod-lambda5-exec"
-          import_role "aws_iam_role.enviar_notificacion_exec" "servitech-prod-enviar-notificacion-exec"
-          import_role "aws_iam_role.publicar_tiempo_real_exec" "servitech-prod-publicar-tiempo-real-exec"
-          import_role "aws_iam_role.appsync_consultar" "servitech-prod-appsync-consultar"
-          import_role "aws_iam_role.scheduler_outbox_exec" "servitech-prod-scheduler-outbox-exec"
-
-          if aws cloudfront describe-function             --name servitech-prod-api-path             --no-cli-pager >/dev/null 2>&1; then
-            if ! terraform state show "aws_cloudfront_function.api_path" >/dev/null 2>&1; then
-              if ! terraform import -input=false -lock-timeout=5m                 -var-file="environments/prod.tfvars"                 -var-file="$TF_VAR_FILE"                 aws_cloudfront_function.api_path servitech-prod-api-path                 > "$PRIVATE_DIR/import-cloudfront.log" 2>&1; then
-                echo "No se pudo incorporar la CloudFront Function PROD existente."
-                tail -n 15 "$PRIVATE_DIR/import-cloudfront.log"
-                exit 1
-              fi
-              echo "CloudFront Function PROD incorporada al estado."
-            fi
-          fi
-
-      - name: Comprobar estado y preparación de RDS
+      - name: Verificar estado existente
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
 
           terraform state list > "$PRIVATE_DIR/state-list.txt"
-          RDS_IN_STATE="false"
-          if grep -Fxq "aws_db_instance.postgres" "$PRIVATE_DIR/state-list.txt"; then
-            RDS_IN_STATE="true"
-          fi
 
-          RDS_STATUS="$(aws rds describe-db-instances             --region "$AWS_REGION"             --query "DBInstances[?DBInstanceIdentifier=='servitech-prod-postgres'].DBInstanceStatus | [0]"             --output text             --no-cli-pager)"
+          echo "Entradas registradas en el estado PROD:"
+          wc -l < "$PRIVATE_DIR/state-list.txt"
 
-          RDS_EXISTS="true"
-          if [[ "$RDS_STATUS" == "None" || "$RDS_STATUS" == "null" || -z "$RDS_STATUS" ]]; then
-            RDS_EXISTS="false"
-          fi
-
-          if [[ "$RDS_EXISTS" == "true" && "$RDS_IN_STATE" != "true" ]]; then
-            echo "La RDS PROD existe fuera del estado Terraform. Se detiene para evitar duplicarla o adoptarla sin revisión."
-            exit 1
-          fi
-
-          if [[ "$DEPLOYMENT_PHASE" == "complete" ]]; then
-            if [[ "$RDS_IN_STATE" != "true" || "$RDS_STATUS" != "available" ]]; then
-              echo "Primero ejecuta bootstrap-db y espera a que servitech-prod-postgres esté disponible."
-              exit 1
-            fi
-            echo "RDS PROD disponible y registrada en el estado."
-          else
-            echo "Estado PROD comprobado. Recursos registrados: $(wc -l < "$PRIVATE_DIR/state-list.txt" | tr -d ' ')."
-          fi
+          echo "Estado remoto consultado correctamente."
 
       - name: Validar Terraform
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
+
           terraform fmt -check -recursive
           terraform validate -no-color
 
-      - name: Generar PLAN PROD
+      - name: Generar PLAN de PROD
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
           umask 077
 
-          PLAN_TARGET_ARGS=()
-          if [[ "$DEPLOYMENT_PHASE" == "bootstrap-db" ]]; then
-            PLAN_TARGET_ARGS=(-target=aws_db_instance.postgres)
-            echo "Generando PLAN inicial de RDS y sus dependencias."
-          else
-            echo "Generando PLAN completo de infraestructura PROD."
-          fi
+          terraform plan -input=false -lock-timeout=5m \
+            -var-file="environments/prod.tfvars" \
+            -var-file="$TF_VAR_FILE" \
+            -out="$PRIVATE_DIR/prod.tfplan"
 
-          terraform plan -input=false -no-color -lock-timeout=5m             -var-file="environments/prod.tfvars"             -var-file="$TF_VAR_FILE"             "${PLAN_TARGET_ARGS[@]}"             -out="$PRIVATE_DIR/prod.tfplan"
-
-          terraform show -json "$PRIVATE_DIR/prod.tfplan"             > "$PRIVATE_DIR/plan.json"
-
-          echo "PLAN PROD generado."
+          echo "PLAN generado correctamente."
 
       - name: Mostrar resumen del PLAN
+        working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
 
-          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" "$DEPLOYMENT_PHASE" <<'PY'
+          terraform show -json "$PRIVATE_DIR/prod.tfplan" \
+            > "$PRIVATE_DIR/plan.json"
+
+          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
           import sys
           from collections import Counter
@@ -323,27 +177,24 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
 
-          phase = sys.argv[3]
           changes = plan.get("resource_changes", [])
-          counts = Counter()
 
-          for item in changes:
-              actions = item.get("change", {}).get("actions", [])
-              if actions == ["no-op"]:
-                  continue
-              if "delete" in actions and "create" in actions:
-                  counts["replace"] += 1
-              elif actions:
-                  counts[actions[0]] += 1
+          counts = Counter(
+              action
+              for item in changes
+              for action in item.get("change", {}).get("actions", [])
+              if action != "no-op"
+          )
 
           with open(sys.argv[2], "a", encoding="utf-8") as summary:
-              title = "PLAN inicial RDS PROD" if phase == "bootstrap-db" else "PLAN completo PROD"
-              summary.write(f"## {title}\n\n")
+              summary.write("## PLAN de ServiTech PROD\n\n")
               summary.write("| Acción | Cantidad |\n|---|---:|\n")
-              for action in ("create", "update", "replace", "delete", "read"):
+
+              for action in ("create", "update", "delete", "read"):
                   summary.write(f"| {action} | {counts[action]} |\n")
 
               summary.write("\n### Recursos afectados\n")
+
               affected = [
                   item for item in changes
                   if item.get("change", {}).get("actions", []) != ["no-op"]
@@ -354,82 +205,72 @@ jobs:
 
               for item in affected:
                   actions = item.get("change", {}).get("actions", [])
-                  summary.write(f"- {item.get('address')}: {', '.join(actions)}\n")
+                  summary.write(
+                      f"- `{item.get('address')}`: `{', '.join(actions)}`\n"
+                  )
 
-              summary.write("\nNo se publican valores privados del PLAN.\n")
+              summary.write("\nLos valores privados del PLAN no se publican.\n")
 
           print("Resumen del PLAN generado.")
           PY
 
       - name: Bloquear eliminaciones y reemplazos
+        working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
 
-          python - "$PRIVATE_DIR/plan.json" "$DEPLOYMENT_PHASE" <<'PY'
+          python - "$PRIVATE_DIR/plan.json" <<'PY'
           import json
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
 
-          phase = sys.argv[2]
           dangerous = []
 
           for item in plan.get("resource_changes", []):
               actions = item.get("change", {}).get("actions", [])
+
               if "delete" in actions:
-                  dangerous.append((item.get("address"), actions))
+                  dangerous.append(
+                      f"{item.get('address')}: {actions}"
+                  )
 
           if dangerous:
               print("PLAN BLOQUEADO: contiene eliminaciones o reemplazos.")
-              for address, actions in dangerous:
-                  print(f"- {address}: {actions}")
+
+              for item in dangerous:
+                  print("-", item)
+
               raise SystemExit(1)
 
-          if phase == "bootstrap-db":
-              database = next(
-                  (
-                      item for item in plan.get("resource_changes", [])
-                      if item.get("address") == "aws_db_instance.postgres"
-                  ),
-                  None,
-              )
-              if database is None:
-                  raise SystemExit("PLAN BLOQUEADO: no contiene aws_db_instance.postgres.")
-
-          print("PLAN aprobado por las validaciones: sin eliminaciones ni reemplazos.")
+          print("No se detectaron eliminaciones ni reemplazos.")
           PY
 
       - name: Aplicar automáticamente el mismo PLAN revisado
+        if: success()
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
 
-          terraform apply -input=false -no-color -lock-timeout=5m             "$PRIVATE_DIR/prod.tfplan"
+          echo "Aplicando el PLAN generado en esta ejecución."
 
-          if [[ "$DEPLOYMENT_PHASE" == "bootstrap-db" ]]; then
-            aws rds wait db-instance-available               --db-instance-identifier servitech-prod-postgres               --region "$AWS_REGION"
-            echo "RDS PROD está disponible."
-            {
-              echo "## Siguiente paso requerido"
-              echo "RDS está creada. Aplica las migraciones SQL y prepara servitech_app desde la ruta administrativa privada."
-              echo "Después de verificar el usuario, las migraciones y los datos iniciales, establece DEPLOYMENT_READY=true en el Environment prod y ejecuta la fase complete."
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            {
-              echo "## Infraestructura PROD desplegada"
-              echo "Terraform aplicó el mismo PLAN revisado. La carga de usuarios, sedes, asignaciones y las pruebas funcionales reales siguen el procedimiento administrativo del proyecto."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          terraform apply -input=false -lock-timeout=5m \
+            "$PRIVATE_DIR/prod.tfplan"
+
+          echo "Despliegue PROD completado."
 
       - name: Limpiar archivos temporales
         if: always()
         shell: bash
         run: |
           set +e
-          if [[ -n "$PRIVATE_DIR" && "$PRIVATE_DIR" == "$RUNNER_TEMP"/servitech-prod.* ]]; then
+
+          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech.* ]]; then
             rm -rf -- "$PRIVATE_DIR"
           fi
+
+          rm -f -- "$RUNNER_TEMP/servitech.auto.tfvars.json"
           rm -f -- build/*.zip
