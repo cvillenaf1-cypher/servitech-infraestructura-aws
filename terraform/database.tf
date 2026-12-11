@@ -38,6 +38,7 @@ resource "aws_db_instance" "postgres" {
 
   backup_retention_period   = 7
   skip_final_snapshot       = var.allow_destroy_dev
+  delete_automated_backups = var.allow_destroy_dev
   final_snapshot_identifier = var.allow_destroy_dev ? null : "${local.name_prefix}-postgres-final"
 
   tags = {
