@@ -333,7 +333,6 @@ jobs:
               for address, actions in unexpected:
                   print(f"Acción inesperada: {address}: {actions}", file=sys.stderr)
               raise SystemExit("El plan contiene acciones distintas de delete; se cancela.")
-          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
           if not deletions:
               raise SystemExit("El plan no contiene recursos para eliminar.")
           with open(sys.argv[2], "a", encoding="utf-8") as summary:
@@ -373,8 +372,8 @@ jobs:
         shell: bash
         run: |
           set +e
-          if [[ "\${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
           if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
+            rm -rf -- "$PRIVATE_DIR"
           fi
           rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
