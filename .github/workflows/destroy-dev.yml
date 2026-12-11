@@ -260,7 +260,7 @@ jobs:
           unset TF_WORKSPACE
           terraform init -input=false -reconfigure -lockfile=readonly \
             -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="region=$AWS_REGION" \\
+            -backend-config="region=$AWS_REGION" \
             -backend-config="key=lab09/dev/terraform.tfstate"
           terraform workspace select dev
           [[ "$(terraform workspace show)" == "dev" ]] || {
@@ -278,7 +278,6 @@ jobs:
             echo "El estado DEV no contiene recursos; no hay nada que destruir." >&2
             exit 1
           }
-            -backend-config="region=$AWS_REGION" \
 
       - name: Validar configuración temporal
         working-directory: terraform
@@ -335,8 +334,8 @@ jobs:
                   print(f"Acción inesperada: {address}: {actions}", file=sys.stderr)
               raise SystemExit("El plan contiene acciones distintas de delete; se cancela.")
           if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
+          if not deletions:
               raise SystemExit("El plan no contiene recursos para eliminar.")
-
           with open(sys.argv[2], "a", encoding="utf-8") as summary:
               summary.write("# Plan de destrucción ServiTech DEV\n\n")
               summary.write(f"**Recursos que se eliminarán: {len(deletions)}**\n\n")
@@ -375,7 +374,7 @@ jobs:
         run: |
           set +e
           if [[ "\${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
-            rm -rf -- "$PRIVATE_DIR"
+          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
           fi
           rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
