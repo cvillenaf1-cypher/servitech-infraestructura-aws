@@ -24,9 +24,9 @@ RDS_STATUSES = frozenset("""
 """.split())
 
 # Los índices de for_each pueden contener puntos, corchetes y comillas escapadas.
-IDENT = r"[^\\W\\d][\\w-]*"
-INDEX = r'(?:\\[(?:[0-9]+|"(?:""[^""\\\\\\x00-\\x1f]|\\\\.)*")\\])?'
-ADDRESS = re.compile(rf"(?:module\\.{IDENT}{INDEX}\\.)*(?P<data>data\\.)?(?P<type>{IDENT})\\.{IDENT}{INDEX}")
+IDENT = r"[^\W\d][\w-]*"
+INDEX = r'(?:\[(?:[0-9]+|"(?:[^"\\\x00-\x1f]|\\.)*")\])?'
+ADDRESS = re.compile(rf"(?:module\.{IDENT}{INDEX}\.)*(?P<data>data\.)?(?P<type>{IDENT})\.{IDENT}{INDEX}")
 
 
 class AuditError(Exception):
@@ -72,10 +72,10 @@ def terraform(args, failure, *, capture=True, env=None):
 def state_summary(listing, aws_types):
     total = 0
     counts = Counter()
-    for line in listing.decode("utf-8").split("\\n"):
+    for line in listing.decode("utf-8").split("\n"):
         if not line.strip():
             continue
-        match = ADDRESS.fullmatch(line.rstrip("\\r"))
+        match = ADDRESS.fullmatch(line.rstrip("\r"))
         if not match:
             raise AuditError("Formato de direccion no reconocido; no se publicaron conteos parciales.")
         if match["data"]:
@@ -100,7 +100,7 @@ def rds_summary():
         "--query", "DBInstances[0].DBInstanceStatus", "--output", "json", "--no-cli-pager", "--color", "off",
     ], capture_output=True)
     if result.returncode:
-        if re.match(rb"(?:aws: \\[ERROR\\]:?\\s+)?An error occurred \\(DBInstanceNotFound(?:Fault)?\\) when calling "
+        if re.match(rb"(?:aws: \[ERROR\]:?\s+)?An error occurred \(DBInstanceNotFound(?:Fault)?\) when calling "
                     rb"the DescribeDBInstances operation:", result.stderr.lstrip()):
             return "RDS: existe=no; estado=no aplica"
         raise AuditError("RDS: existencia y estado no comprobados (fallo de consulta).")
@@ -133,7 +133,7 @@ def audit():
     aws_types = schema["provider_schemas"]["registry.terraform.io/hashicorp/aws"]["resource_schemas"]
     if not isinstance(aws_types, dict):
         raise AuditError("Esquema del proveedor AWS no valido.")
-    print("\\n".join(state_summary(listing, aws_types)))
+    print("\n".join(state_summary(listing, aws_types)))
     print(rds_summary())
 
 
