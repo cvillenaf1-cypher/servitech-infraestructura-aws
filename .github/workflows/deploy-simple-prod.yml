@@ -129,8 +129,7 @@ jobs:
     needs: ci_gate
     if: >-
       needs.ci_gate.result == 'success' &&
-      needs.ci_gate.outputs.should_deploy == 'true' &&
-      (needs.ci_gate.outputs.workspace == 'prod' || vars.DEPLOYMENT_READY == 'true')
+      needs.ci_gate.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ${{ needs.ci_gate.outputs.workspace }}
@@ -142,7 +141,6 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-      DEPLOYMENT_READY: ${{ vars.DEPLOYMENT_READY }}
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
 
@@ -161,6 +159,8 @@ jobs:
 
       - name: Comprobar configuración del ambiente
         shell: bash
+        env:
+          DEPLOYMENT_READY: ${{ vars.DEPLOYMENT_READY }}
         run: |
           set -euo pipefail
 
@@ -170,8 +170,8 @@ jobs:
           }
 
           if [[ "$DEPLOY_WORKSPACE" == "dev" && "$DEPLOYMENT_READY" != "true" ]]; then
-            echo "DEV no está marcado como DEPLOYMENT_READY=true."
-            echo "Se omite el despliegue hasta completar la preparación administrativa y de base de datos."
+            echo "DESPLIEGUE DEV BLOQUEADO: DEPLOYMENT_READY debe ser true en el Environment dev."
+            echo "No se autenticó en AWS ni se ejecutó Terraform."
             exit 1
           fi
 
