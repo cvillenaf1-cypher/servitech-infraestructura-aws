@@ -1,49 +1,199 @@
+name: ServiTech - Despliegue automático DEV/PROD
 
-name: ServiTech - Despliegue simple PROD
+run-name: ServiTech deploy / ${{ github.event.workflow_run.head_branch || github.ref_name }}
 
 on:
-  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - ServiTech CI
+    types:
+      - completed
+    branches:
+      - development
+      - main
 
 permissions:
+  actions: read
   contents: read
   id-token: write
 
 concurrency:
-  group: servitech-prod-deploy
+  group: servitech-${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' && 'prod' || 'dev' }}-deploy
   cancel-in-progress: false
 
 jobs:
+  ci_gate:
+    name: Confirmar CI y commit de despliegue
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["development","main"]'), github.event.workflow_run.head_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      target_branch: ${{ steps.target.outputs.branch }}
+      target_sha: ${{ steps.target.outputs.sha }}
+      workspace: ${{ steps.target.outputs.workspace }}
+      should_deploy: ${{ steps.target.outputs.should_deploy }}
+    steps:
+      - name: Identificar el commit y comprobar CI
+        id: target
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          [[ "$EVENT_NAME" == "workflow_run" ]]
+          [[ "$RUN_EVENT" == "push" && "$RUN_CONCLUSION" == "success" ]]
+
+          TARGET_BRANCH="$RUN_BRANCH"
+          TARGET_SHA="$RUN_SHA"
+
+          case "$TARGET_BRANCH" in
+            development) WORKSPACE="dev" ;;
+            main) WORKSPACE="prod" ;;
+            *)
+              echo "Rama no autorizada para despliegue."
+              exit 1
+              ;;
+          esac
+
+          # Solo se despliega el HEAD vigente de la rama. Esto evita aplicar
+          # un commit antiguo si varios pushes terminan CI casi al mismo tiempo.
+          gh api "repos/$GITHUB_REPOSITORY/branches/$TARGET_BRANCH" \
+            > "$RUNNER_TEMP/branch.json"
+
+          CURRENT_SHA="$(python - "$RUNNER_TEMP/branch.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              print(json.load(stream)["commit"]["sha"])
+          PY
+          )"
+
+          if [[ "$CURRENT_SHA" != "$TARGET_SHA" ]]; then
+            echo "Este commit ya fue superado por otro en $TARGET_BRANCH. No se desplegará."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Un merge que solo cambia workflows no debe ejecutar Terraform.
+          SHOULD_DEPLOY="true"
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_SHA" \
+              > "$RUNNER_TEMP/target-commit.json"
+
+            SHOULD_DEPLOY="$(python - "$RUNNER_TEMP/target-commit.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              commit = json.load(stream)
+
+          files = [item.get("filename", "") for item in commit.get("files", [])]
+          if not files:
+              raise SystemExit(
+                  "GitHub no devolvió los archivos del commit; "
+                  "se detiene el despliegue por seguridad."
+              )
+
+          only_workflows = all(path.startswith(".github/workflows/") for path in files)
+          print("false" if only_workflows else "true")
+          PY
+            )"
+          fi
+
+          {
+            echo "branch=$TARGET_BRANCH"
+            echo "sha=$TARGET_SHA"
+            echo "workspace=$WORKSPACE"
+            echo "should_deploy=$SHOULD_DEPLOY"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Commit validado: $TARGET_BRANCH / $TARGET_SHA"
+          if [[ "$SHOULD_DEPLOY" == "false" ]]; then
+            echo "El commit solo modifica workflows. No se ejecutará Terraform."
+          fi
+
   deploy:
-    name: PLAN y despliegue PROD
+    name: PLAN y despliegue ${{ needs.ci_gate.outputs.workspace }}
+    needs: ci_gate
+    if: >-
+      needs.ci_gate.result == 'success' &&
+      needs.ci_gate.outputs.should_deploy == 'true' &&
+      (needs.ci_gate.outputs.workspace == 'prod' || vars.DEPLOYMENT_READY == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    environment: prod
+    environment: ${{ needs.ci_gate.outputs.workspace }}
 
     env:
+      TARGET_BRANCH: ${{ needs.ci_gate.outputs.target_branch }}
+      TARGET_SHA: ${{ needs.ci_gate.outputs.target_sha }}
+      DEPLOY_WORKSPACE: ${{ needs.ci_gate.outputs.workspace }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      DEPLOYMENT_READY: ${{ vars.DEPLOYMENT_READY }}
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
 
     steps:
-      - name: Descargar repositorio
+      - name: Descargar el commit que pasó CI
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.ci_gate.outputs.target_sha }}
           persist-credentials: false
 
-      - name: Preparar Terraform y Python
+      - name: Preparar Terraform
         uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.16.2"
           terraform_wrapper: false
+
+      - name: Comprobar configuración del ambiente
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ -n "$AWS_REGION" && -n "$AWS_ACCOUNT_ID" && -n "$TF_STATE_BUCKET" ]] || {
+            echo "Faltan variables AWS_REGION, AWS_ACCOUNT_ID o TF_STATE_BUCKET."
+            exit 1
+          }
+
+          if [[ "$DEPLOY_WORKSPACE" == "dev" && "$DEPLOYMENT_READY" != "true" ]]; then
+            echo "DEV no está marcado como DEPLOYMENT_READY=true."
+            echo "Se omite el despliegue hasta completar la preparación administrativa y de base de datos."
+            exit 1
+          fi
+
+          [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+          if [[ "$DEPLOY_WORKSPACE" == "dev" && "$TARGET_BRANCH" != "development" ]]; then
+            echo "DEV solo puede desplegar desde development."
+            exit 1
+          fi
+
+          if [[ "$DEPLOY_WORKSPACE" == "prod" && "$TARGET_BRANCH" != "main" ]]; then
+            echo "PROD solo puede desplegar desde main."
+            exit 1
+          fi
 
       - name: Autenticar en AWS mediante OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: servitech-prod-${{ github.run_id }}
+          role-session-name: servitech-${{ needs.ci_gate.outputs.workspace }}-${{ github.run_id }}
           mask-aws-account-id: true
 
       - name: Comprobar cuenta AWS
@@ -54,11 +204,11 @@ jobs:
           ACTUAL_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
 
           if [[ "$ACTUAL_ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
-            echo "La cuenta AWS no corresponde a la configurada."
+            echo "La cuenta AWS no corresponde al ambiente configurado."
             exit 1
           fi
 
-          echo "Cuenta AWS PROD verificada."
+          echo "Cuenta AWS verificada para $DEPLOY_WORKSPACE."
 
       - name: Construir los siete paquetes Lambda
         shell: bash
@@ -75,18 +225,57 @@ jobs:
 
           PRIVATE_DIR="$(mktemp -d "$RUNNER_TEMP/servitech.XXXXXXXX")"
           echo "PRIVATE_DIR=$PRIVATE_DIR" >> "$GITHUB_ENV"
+          TF_VAR_FILE="$PRIVATE_DIR/servitech.auto.tfvars.json"
 
-          python - <<'PY'
+          TF_VAR_FILE="$TF_VAR_FILE" python - <<'PY'
           import json
           import os
           from pathlib import Path
 
-          config = json.loads(
-              os.environ.get("TF_CONFIG_JSON", "{}") or "{}"
-          )
+          raw = os.environ.get("TF_CONFIG_JSON") or "{}"
+          config = json.loads(raw)
 
           if not isinstance(config, dict):
               raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+
+          required = ("AWS_ACCOUNT_ID", "AWS_REGION", "DATABASE_APP_SECRET_ARN")
+          missing = [key for key in required if not os.environ.get(key)]
+          if missing:
+              raise SystemExit("Faltan variables privadas obligatorias.")
+
+          allowed = {
+              "database_app_secret_kms_key_arn",
+              "database_storage_kms_key_arn",
+              "create_database_storage_kms_key",
+              "lambda4_reserved_concurrency",
+              "log_retention_days",
+              "operational_alarm_actions",
+              "sms_relevant_states",
+              "backup_configuration",
+              "backup_copy",
+              "frontend_domain",
+              "api_gateway_logging",
+          }
+          if set(config) - allowed:
+              raise SystemExit("TF_CONFIG_JSON contiene variables no admitidas.")
+
+          logging = config.get("api_gateway_logging") or {}
+          if not isinstance(logging, dict):
+              raise SystemExit("api_gateway_logging debe ser un objeto JSON.")
+          if set(logging) - {"existing_cloudwatch_role_arn", "manage_regional_account"}:
+              raise SystemExit("api_gateway_logging contiene propiedades no admitidas.")
+
+          # DEV administra el ajuste regional de API Gateway; PROD reutiliza el rol.
+          if (
+              os.environ["DEPLOY_WORKSPACE"] == "prod"
+              and not logging.get("existing_cloudwatch_role_arn")
+          ):
+              raise SystemExit("PROD necesita existing_cloudwatch_role_arn en TF_CONFIG_JSON.")
+
+          logging["manage_regional_account"] = (
+              os.environ["DEPLOY_WORKSPACE"] == "dev"
+          )
+          config["api_gateway_logging"] = logging
 
           config.update({
               "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
@@ -94,16 +283,15 @@ jobs:
               "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
           })
 
-          target = Path(os.environ["RUNNER_TEMP"]) / "servitech.auto.tfvars.json"
+          target = Path(os.environ["TF_VAR_FILE"])
           target.write_text(json.dumps(config), encoding="utf-8")
           target.chmod(0o600)
-
           print("Variables privadas preparadas.")
           PY
 
-          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech.auto.tfvars.json" >> "$GITHUB_ENV"
+          echo "TF_VAR_FILE=$TF_VAR_FILE" >> "$GITHUB_ENV"
 
-      - name: Inicializar backend S3 y seleccionar PROD
+      - name: Inicializar backend S3 y seleccionar workspace
         working-directory: terraform
         shell: bash
         run: |
@@ -115,13 +303,10 @@ jobs:
             -backend-config="region=$AWS_REGION" \
             -backend-config="key=lab09/dev/terraform.tfstate"
 
-          if terraform workspace list -no-color | sed -E 's/^[*[:space:]]+//' | grep -Fxq "prod"; then
-            terraform workspace select prod
-          else
-            terraform workspace new prod
-          fi
+          terraform workspace select "$DEPLOY_WORKSPACE"
 
-          echo "Backend y workspace PROD configurados."
+          [[ "$(terraform workspace show)" == "$DEPLOY_WORKSPACE" ]]
+          echo "Backend y workspace $DEPLOY_WORKSPACE configurados."
 
       - name: Verificar estado existente
         working-directory: terraform
@@ -131,21 +316,24 @@ jobs:
 
           terraform state list > "$PRIVATE_DIR/state-list.txt"
 
-          echo "Entradas registradas en el estado PROD:"
-          wc -l < "$PRIVATE_DIR/state-list.txt"
+          RESOURCE_COUNT="$(wc -l < "$PRIVATE_DIR/state-list.txt" | tr -d ' ')"
+          if [[ "$RESOURCE_COUNT" -eq 0 ]]; then
+            echo "El estado $DEPLOY_WORKSPACE está vacío. Se detiene para evitar crear recursos duplicados."
+            exit 1
+          fi
 
-          echo "Estado remoto consultado correctamente."
+          echo "Entradas registradas en el estado $DEPLOY_WORKSPACE: $RESOURCE_COUNT"
+          echo "Estado remoto existente verificado."
 
       - name: Validar Terraform
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
-
           terraform fmt -check -recursive
           terraform validate -no-color
 
-      - name: Generar PLAN de PROD
+      - name: Generar PLAN del ambiente
         working-directory: terraform
         shell: bash
         run: |
@@ -153,11 +341,11 @@ jobs:
           umask 077
 
           terraform plan -input=false -lock-timeout=5m \
-            -var-file="environments/prod.tfvars" \
+            -var-file="environments/$DEPLOY_WORKSPACE.tfvars" \
             -var-file="$TF_VAR_FILE" \
-            -out="$PRIVATE_DIR/prod.tfplan"
+            -out="$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan"
 
-          echo "PLAN generado correctamente."
+          echo "PLAN generado para $DEPLOY_WORKSPACE."
 
       - name: Mostrar resumen del PLAN
         working-directory: terraform
@@ -166,10 +354,10 @@ jobs:
           set -euo pipefail
           umask 077
 
-          terraform show -json "$PRIVATE_DIR/prod.tfplan" \
+          terraform show -json "$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan" \
             > "$PRIVATE_DIR/plan.json"
 
-          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" "$DEPLOY_WORKSPACE" <<'PY'
           import json
           import sys
           from collections import Counter
@@ -177,8 +365,8 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as stream:
               plan = json.load(stream)
 
+          workspace = sys.argv[3]
           changes = plan.get("resource_changes", [])
-
           counts = Counter(
               action
               for item in changes
@@ -187,14 +375,13 @@ jobs:
           )
 
           with open(sys.argv[2], "a", encoding="utf-8") as summary:
-              summary.write("## PLAN de ServiTech PROD\n\n")
+              summary.write(f"## PLAN de ServiTech {workspace.upper()}\n\n")
               summary.write("| Acción | Cantidad |\n|---|---:|\n")
 
               for action in ("create", "update", "delete", "read"):
                   summary.write(f"| {action} | {counts[action]} |\n")
 
               summary.write("\n### Recursos afectados\n")
-
               affected = [
                   item for item in changes
                   if item.get("change", {}).get("actions", []) != ["no-op"]
@@ -262,28 +449,24 @@ jobs:
 
           if dangerous:
               print("PLAN BLOQUEADO: contiene eliminaciones o reemplazos no autorizados.")
-
               for item in dangerous:
                   print("-", item)
-
               raise SystemExit(1)
 
           print("No se detectaron eliminaciones ni reemplazos no autorizados.")
           PY
 
-      - name: Aplicar automáticamente el mismo PLAN revisado
-        if: success()
+      - name: Aplicar automáticamente el mismo PLAN validado
         working-directory: terraform
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Aplicando el PLAN generado en esta ejecución."
-
+          echo "Aplicando el PLAN generado para $DEPLOY_WORKSPACE."
           terraform apply -input=false -lock-timeout=5m \
-            "$PRIVATE_DIR/prod.tfplan"
+            "$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan"
 
-          echo "Despliegue PROD completado."
+          echo "Despliegue $DEPLOY_WORKSPACE completado."
 
       - name: Limpiar archivos temporales
         if: always()
@@ -291,9 +474,8 @@ jobs:
         run: |
           set +e
 
-          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech.* ]]; then
-            rm -rf -- "$PRIVATE_DIR"
-          fi
+          case "${PRIVATE_DIR:-}" in
+            "$RUNNER_TEMP"/servitech.*) rm -rf -- "$PRIVATE_DIR" ;;
+          esac
 
-          rm -f -- "$RUNNER_TEMP/servitech.auto.tfvars.json"
           rm -f -- build/*.zip
