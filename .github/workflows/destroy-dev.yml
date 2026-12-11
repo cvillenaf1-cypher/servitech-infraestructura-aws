@@ -77,11 +77,10 @@ jobs:
               "aws_region": os.environ["AWS_REGION"],
               "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
           })
-          target = Path(os.environ["RUNNER_TEMP"]) / "servitech-destroy.auto.tfvars.json"
+          target = Path(os.environ["TF_CONFIG_FILE"])
           target.write_text(json.dumps(config), encoding="utf-8")
           target.chmod(0o600)
           PY
-          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech-destroy.auto.tfvars.json" >> "$GITHUB_ENV"
       - name: Construir paquetes Lambda
         run: bash scripts/build_lambdas_ci.sh
       - name: Autenticar en AWS mediante OIDC
@@ -132,7 +131,6 @@ jobs:
         shell: bash
         run: |
           case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
-          rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
 
   destroy:
@@ -209,11 +207,10 @@ jobs:
               "aws_region": os.environ["AWS_REGION"],
               "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
           })
-          target = Path(os.environ["RUNNER_TEMP"]) / "servitech-destroy.auto.tfvars.json"
+          target = Path(os.environ["TF_CONFIG_FILE"])
           target.write_text(json.dumps(config), encoding="utf-8")
           target.chmod(0o600)
           PY
-          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech-destroy.auto.tfvars.json" >> "$GITHUB_ENV"
       - name: Descargar artefacto cifrado del PLAN
         uses: actions/download-artifact@v4
         with:
@@ -265,5 +262,4 @@ jobs:
         shell: bash
         run: |
           case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
-          rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
