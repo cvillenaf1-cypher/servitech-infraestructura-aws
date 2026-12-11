@@ -116,10 +116,10 @@ jobs:
             -backend-config="key=lab09/dev/terraform.tfstate"
 
           if terraform workspace list -no-color | sed -E 's/^[*[:space:]]+//' | grep -Fxq "prod"; then
-  terraform workspace select prod
-else
-  terraform workspace new prod
-fi
+            terraform workspace select prod
+          else
+            terraform workspace new prod
+          fi
 
           echo "Backend y workspace PROD configurados."
 
