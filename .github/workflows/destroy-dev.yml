@@ -175,7 +175,7 @@ jobs:
 
           def remove_resource(source, resource_type, resource_name):
               pattern = re.compile(
-                  rf'(?m)^resource "{re.escape(resource_type)}" "{re.escape(resource_name)}" \\{{'
+                  rf'(?m)^resource "{re.escape(resource_type)}" "{re.escape(resource_name)}" \{'
               )
               match = pattern.search(source)
               if not match:
@@ -190,7 +190,7 @@ jobs:
                   if in_string:
                       if escaped:
                           escaped = False
-                      elif char == "\\\\":
+                      elif char == "\\":
                           escaped = True
                       elif char == '"':
                           in_string = False
@@ -203,7 +203,7 @@ jobs:
                       depth -= 1
                       if depth == 0:
                           end = index + 1
-                          while end < len(source) and source[end] in "\\r\\n":
+                          while end < len(source) and source[end] in "\r\n":
                               end += 1
                           return source[:start] + source[end:]
               raise SystemExit(f"Bloque Terraform sin cerrar: {resource_type}.{resource_name}")
@@ -215,8 +215,8 @@ jobs:
           ):
               text = remove_resource(text, resource_type, resource_name)
               text += (
-                  f'\\nremoved {{\\n  from = {resource_type}.{resource_name}\\n'
-                  '  lifecycle { destroy = false }\\n}\\n'
+                  f'\nremoved {{\n  from = {resource_type}.{resource_name}\n'
+                  '  lifecycle { destroy = false }\n}\n'
               )
           monitoring.write_text(text, encoding="utf-8")
 
@@ -224,7 +224,7 @@ jobs:
           api = root / "api.tf"
           api_text = api.read_text(encoding="utf-8")
           api_text, dependency_count = re.subn(
-              r'(?m)^\\s*depends_on = \\[aws_api_gateway_account\\.regional_logs\\]\\s*\\n',
+              r'(?m)^\s*depends_on = \[aws_api_gateway_account\.regional_logs\]\s*\n',
               '',
               api_text,
           )
@@ -278,7 +278,7 @@ jobs:
             echo "El estado DEV no contiene recursos; no hay nada que destruir." >&2
             exit 1
           }
-          echo "Estado remoto DEV localizado. El backend no forma parte de la destrucción."
+            -backend-config="region=$AWS_REGION" \
 
       - name: Validar configuración temporal
         working-directory: terraform
@@ -334,7 +334,7 @@ jobs:
               for address, actions in unexpected:
                   print(f"Acción inesperada: {address}: {actions}", file=sys.stderr)
               raise SystemExit("El plan contiene acciones distintas de delete; se cancela.")
-          if not deletions:
+          if [[ "${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
               raise SystemExit("El plan no contiene recursos para eliminar.")
 
           with open(sys.argv[2], "a", encoding="utf-8") as summary:
