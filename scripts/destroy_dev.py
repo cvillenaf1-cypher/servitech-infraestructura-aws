@@ -114,7 +114,13 @@ def prepare():
     replace_once(TF / "backup.tf", "force_destroy = false", "force_destroy = true")
     replace_once(TF / "backup.tf", "deletion_window_in_days = 30", "deletion_window_in_days = 7")
     replace_once(db, "deletion_window_in_days = 30", "deletion_window_in_days = 7")
-    print("Configuracion temporal preparada; no se modifica ningun archivo del repositorio.")
+    replace_once(
+        TF / "api.tf",
+        "  depends_on = [aws_api_gateway_account.regional_logs]\n",
+        "",
+    )
+    run(["terraform", "fmt", "-recursive"])
+    print("Configuracion temporal preparada; se conserva el singleton regional de API Gateway.")
 
 
 def plan_changes(plan_json):
@@ -156,7 +162,10 @@ def make_plan():
     require(before, "El estado DEV esta vacio; no hay nada que destruir.")
     require(SHARED.issubset(set(before)),
             "Falta un recurso regional compartido esperado; se cancela por seguridad.")
-    targets = sorted(set(before) - SHARED)
+    targets = sorted(
+        address for address in before
+        if not address.startswith("data.") and address not in SHARED
+    )
     require(targets, "No hay recursos DEV propios para eliminar.")
 
     command = [
@@ -344,9 +353,9 @@ def disable_protections():
 
 
 def verify_empty():
-    remaining = set(addresses())
-    require(remaining == SHARED, f"Quedan recursos en DEV: {sorted(remaining)}")
-    print("DEV vacio. Solo permanece la configuracion regional compartida de API Gateway.")
+    remaining = {address for address in addresses() if not address.startswith("data.")}
+    require(remaining == SHARED, f"Quedan recursos administrados en DEV: {sorted(remaining)}")
+    print("DEV sin recursos administrados propios. Se conserva API Gateway regional.")
 
 
 def main():
