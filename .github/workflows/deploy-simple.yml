@@ -10,6 +10,9 @@ on:
       - ".github/workflows/destroy-dev.yml"
       - "scripts/destroy_dev.py"
       - ".github/workflows/deploy-simple.yml"
+      - ".github/workflows/audit-dev-state.yml"
+      - "scripts/audit_dev_state.py"
+      - "tests/test_audit_dev_state.py"
 
   workflow_dispatch:
 
