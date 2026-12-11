@@ -65,7 +65,7 @@ class AuditTests(unittest.TestCase):
     def test_only_aggregates_and_reviewed_status_are_public(self):
         listing = "\n".join((
             "aws_db_instance." + SECRET,
-            r'module.parent["arn:aws:iam::123456789012:role/test"].module.child[0].aws_subnet.foo["x.y\\"]z"]',
+            r'module.parent["arn:aws:iam::123456789012:role/test"].module.child[0].aws_subnet.foo["x.y\"]z"]',
             'aws_subnet.bar["::error::aws_vpc.fake"]', "aws_vpc.x",
             "module.m.data.aws_s3_bucket." + SECRET, "data.aws_security_group.reader",
             "terraform_data." + SECRET, "aws_kms_key.only_in_state", "aws_canario_privado.fake",
