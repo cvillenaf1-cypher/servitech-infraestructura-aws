@@ -1,3 +1,4 @@
+# Prueba controlada de despliegue automatico DEV: comentario sin cambios funcionales.
 output "frontend_url" {
   description = "URL HTTPS del frontend servido por CloudFront."
   value       = local.frontend_url
