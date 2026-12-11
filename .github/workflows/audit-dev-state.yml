@@ -32,9 +32,9 @@ jobs:
       - name: Autenticar la sesion de auditoria de solo lectura
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: \${{ secrets.AWS_PLAN_ROLE_ARN }}
-          aws-region: \${{ vars.AWS_REGION }}
-          role-session-name: servitech-dev-audit-\${{ github.run_id }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-audit-${{ github.run_id }}
           unset-current-credentials: true
           mask-aws-account-id: true
           # Solo limita esta sesion OIDC; no cambia el rol ni sus politicas.
@@ -47,7 +47,7 @@ jobs:
         working-directory: terraform
         shell: bash
         env:
-          TF_STATE_BUCKET: \${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_IN_AUTOMATION: "true"
           TF_INPUT: "false"
           TF_LOG: "OFF"
