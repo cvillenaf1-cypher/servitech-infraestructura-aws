@@ -122,7 +122,7 @@ def audit():
     terraform_env.pop("TF_WORKSPACE", None)
     terraform(["init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
                f"-backend-config=bucket={bucket}", f"-backend-config=region={region}"],
-              "No se pudo inicializar el backend DEV.", env=terraform_env)
+              "No se pudo inicializar el backend DEV.", capture=False, env=terraform_env)
     terraform(["workspace", "select", "dev"], "No se pudo seleccionar el workspace DEV.", env=terraform_env)
     if terraform(["workspace", "show"], "No se pudo consultar el workspace DEV.", env=terraform_env).strip() != b"dev":
         raise AuditError("El workspace activo no es DEV.")
