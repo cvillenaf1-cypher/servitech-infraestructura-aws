@@ -149,6 +149,16 @@ variable "backup_copy" {
   }
 }
 
+variable "allow_destroy_dev" {
+  description = "Habilita exclusivamente el procedimiento destructivo manual del workspace DEV."
+  type        = bool
+  default     = false
+  validation {
+    condition     = !var.allow_destroy_dev || terraform.workspace == "dev"
+    error_message = "La destrucción explícita solo se permite en el workspace dev."
+  }
+}
+
 variable "aws_profile" {
   description = "Perfil AWS opcional; null permite usar AWS_PROFILE o credenciales temporales de OIDC"
   type        = string
