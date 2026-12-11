@@ -1,3 +1,4 @@
+# Prueba DEV posterior a la correccion de DEPLOYMENT_READY: comentario sin cambios funcionales.
 # Prueba controlada de despliegue automatico DEV: comentario sin cambios funcionales.
 output "frontend_url" {
   description = "URL HTTPS del frontend servido por CloudFront."
