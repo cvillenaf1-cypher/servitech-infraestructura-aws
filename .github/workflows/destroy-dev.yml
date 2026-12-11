@@ -129,7 +129,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          case "\${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
+          case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
           rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
 
@@ -260,6 +260,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          case "\${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
+          case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
           rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
           rm -f -- build/*.zip
