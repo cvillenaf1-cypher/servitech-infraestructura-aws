@@ -1,18 +1,316 @@
-name: ServiTech Retirada DEV (solo instrucciones)
+name: ServiTech Destroy DEV
+
+run-name: Destroy DEV / \${{ github.run_id }}
 
 on:
   workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Escribe DESTROY-DEV para confirmar la eliminación de los recursos DEV
+        type: string
+        required: true
 
 permissions:
   contents: read
+  id-token: write
+
+concurrency:
+  group: servitech-primary-dev
+  cancel-in-progress: false
 
 jobs:
-  retirement:
+  destroy:
     if: github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev
+    env:
+      AWS_REGION: \${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: \${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: \${{ vars.TF_STATE_BUCKET }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
     steps:
-      - name: Informar del procedimiento administrativo
+      - name: Descargar repositorio sin credenciales persistentes
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Comprobar confirmación y rama
+        shell: bash
+        env:
+          CONFIRMATION: \${{ inputs.confirmation }}
         run: |
-          echo 'Retirada automatica deshabilitada. Consultar README: Retirada coordinada.'
-          echo 'Conservar snapshots, datos, secretos y el rol regional utilizado por PROD.'
-          echo 'RDS y Cognito mantienen prevent_destroy literal; no se modifica ninguna proteccion.'
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/development" ]] || {
+            echo "Destroy solo se permite desde development." >&2
+            exit 1
+          }
+          [[ "$CONFIRMATION" == "DESTROY-DEV" ]] || {
+            echo "Confirmación incorrecta. No se realizará ninguna eliminación." >&2
+            exit 1
+          }
+          [[ -n "$AWS_ACCOUNT_ID" && "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || {
+            echo "AWS_ACCOUNT_ID no está configurado correctamente." >&2
+            exit 1
+          }
+          [[ -n "$AWS_REGION" && -n "$TF_STATE_BUCKET" ]] || {
+            echo "Faltan AWS_REGION o TF_STATE_BUCKET." >&2
+            exit 1
+          }
+
+      - name: Preparar Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.2"
+          terraform_wrapper: false
+
+      - name: Construir los paquetes Lambda requeridos por la configuración
+        shell: bash
+        run: bash scripts/build_lambdas_ci.sh
+
+      - name: Autenticar en AWS mediante OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: \${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: \${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-destroy-\${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Verificar cuenta AWS
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(aws sts get-caller-identity --query Account --output text)"
+          [[ "$actual" == "$AWS_ACCOUNT_ID" ]] || {
+            echo "La identidad OIDC no pertenece a la cuenta AWS configurada." >&2
+            exit 1
+          }
+          echo "Cuenta AWS verificada."
+
+      - name: Preparar variables privadas
+        shell: bash
+        env:
+          TF_CONFIG_JSON: \${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: \${{ secrets.DATABASE_APP_SECRET_ARN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
+          echo "PRIVATE_DIR=$private" >> "$GITHUB_ENV"
+
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          raw = os.environ.get("TF_CONFIG_JSON", "{}") or "{}"
+          config = json.loads(raw)
+          if not isinstance(config, dict):
+              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+
+          config.update({
+              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
+              "aws_region": os.environ["AWS_REGION"],
+              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
+          })
+
+          target = Path(os.environ["RUNNER_TEMP"]) / "servitech-destroy.auto.tfvars.json"
+          target.write_text(json.dumps(config), encoding="utf-8")
+          target.chmod(0o600)
+          print("Variables privadas preparadas.")
+          PY
+          echo "TF_VAR_FILE=$RUNNER_TEMP/servitech-destroy.auto.tfvars.json" >> "$GITHUB_ENV"
+
+      - name: Preparar configuración temporal de destrucción
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("terraform")
+          total = 0
+          for path in root.rglob("*.tf"):
+              text = path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r'(?m)^(\s*prevent_destroy\s*=\s*)true(\s*(?:#.*)?$)',
+                  r'\1false\2',
+                  text,
+              )
+              if count:
+                  path.write_text(updated, encoding="utf-8")
+                  total += count
+          if total != 5:
+              raise SystemExit(
+                  f"Se esperaban 5 protecciones prevent_destroy; encontradas: {total}. Abortando."
+              )
+
+          db = root / "database.tf"
+          text = db.read_text(encoding="utf-8")
+          if text.count("deletion_protection    = true") != 1:
+              raise SystemExit("Protección RDS inesperada.")
+          text = text.replace("deletion_protection    = true", "deletion_protection    = false", 1)
+          old = 'skip_final_snapshot       = false\n  final_snapshot_identifier = "\${local.name_prefix}-postgres-final"'
+          new = 'skip_final_snapshot       = true\n  delete_automated_backups  = true\n  final_snapshot_identifier = null'
+          if text.count(old) != 1:
+              raise SystemExit("Configuración de snapshot RDS inesperada.")
+          db.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+          cognito = root / "cognito.tf"
+          text = cognito.read_text(encoding="utf-8")
+          if text.count('deletion_protection = "ACTIVE"') != 1:
+              raise SystemExit("Protección Cognito inesperada.")
+          cognito.write_text(
+              text.replace('deletion_protection = "ACTIVE"', 'deletion_protection = "INACTIVE"', 1),
+              encoding="utf-8",
+          )
+
+          for filename in ("frontend.tf", "storage.tf"):
+              path = root / filename
+              text = path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r'(resource "aws_s3_bucket" "[^"]+" \{\n)',
+                  r'\1  force_destroy = true\n',
+                  text,
+              )
+              if count != 1:
+                  raise SystemExit(f"Se esperaba un bucket S3 en {filename}; encontrados: {count}.")
+              path.write_text(updated, encoding="utf-8")
+
+          backup = root / "backup.tf"
+          text = backup.read_text(encoding="utf-8")
+          if text.count("force_destroy = false") != 1:
+              raise SystemExit("Configuración de AWS Backup inesperada.")
+          backup.write_text(text.replace("force_destroy = false", "force_destroy = true", 1), encoding="utf-8")
+          print("Configuración temporal preparada; los archivos originales del repositorio no se modifican.")
+          PY
+
+      - name: Inicializar backend existente y seleccionar workspace DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset TF_WORKSPACE
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION"
+          terraform workspace select dev
+          [[ "$(terraform workspace show)" == "dev" ]] || {
+            echo "Workspace distinto de dev. Abortando." >&2
+            exit 1
+          }
+
+      - name: Comprobar estado DEV no vacío
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform state list > "$PRIVATE_DIR/state-list.txt"
+          [[ -s "$PRIVATE_DIR/state-list.txt" ]] || {
+            echo "El estado DEV no contiene recursos; no hay nada que destruir." >&2
+            exit 1
+          }
+          echo "Estado remoto DEV localizado. El backend no forma parte de la destrucción."
+
+      - name: Validar configuración temporal
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive
+          terraform validate -no-color
+
+      - name: Desactivar protecciones RDS y Cognito mediante Terraform
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -auto-approve -lock-timeout=5m \
+            -var-file="environments/dev.tfvars" \
+            -var-file="$TF_VAR_FILE" \
+            -target=aws_db_instance.postgres \
+            -target=aws_cognito_user_pool.servitech
+
+      - name: Generar y validar plan de destrucción
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          terraform plan -destroy -input=false -lock-timeout=5m \
+            -var-file="environments/dev.tfvars" \
+            -var-file="$TF_VAR_FILE" \
+            -out="$PRIVATE_DIR/destroy.tfplan"
+          terraform show -json "$PRIVATE_DIR/destroy.tfplan" > "$PRIVATE_DIR/destroy-plan.json"
+
+          python - "$PRIVATE_DIR/destroy-plan.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              plan = json.load(stream)
+
+          deletions = []
+          unexpected = []
+          for item in plan.get("resource_changes", []):
+              actions = item.get("change", {}).get("actions", [])
+              if not actions or actions == ["no-op"]:
+                  continue
+              address = item.get("address", "<unknown>")
+              if actions == ["delete"]:
+                  deletions.append(address)
+              else:
+                  unexpected.append((address, actions))
+
+          if unexpected:
+              for address, actions in unexpected:
+                  print(f"Acción inesperada: {address}: {actions}", file=sys.stderr)
+              raise SystemExit("El plan contiene acciones distintas de delete; se cancela.")
+          if not deletions:
+              raise SystemExit("El plan no contiene recursos para eliminar.")
+
+          with open(sys.argv[2], "a", encoding="utf-8") as summary:
+              summary.write("# Plan de destrucción ServiTech DEV\n\n")
+              summary.write(f"**Recursos que se eliminarán: {len(deletions)}**\n\n")
+              for address in sorted(deletions):
+                  summary.write(f"- \`{address}\`\n")
+              summary.write(
+                  "\nSe aplicará el mismo plan binario generado en este trabajo. "
+                  "El backend S3 y el estado remoto se conservan.\n"
+              )
+          print(f"Plan validado: {len(deletions)} recursos para eliminar.")
+          PY
+
+      - name: Aplicar exactamente el plan generado
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -auto-approve -lock-timeout=5m "$PRIVATE_DIR/destroy.tfplan"
+
+      - name: Verificar que el estado DEV quedó vacío
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform state list > "$PRIVATE_DIR/state-after.txt"
+          if [[ -s "$PRIVATE_DIR/state-after.txt" ]]; then
+            echo "Quedan recursos en el estado DEV:" >&2
+            cat "$PRIVATE_DIR/state-after.txt" >&2
+            exit 1
+          fi
+          echo "Estado DEV vacío. Backend S3 y estado remoto conservados."
+
+      - name: Limpiar archivos temporales
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ "\${PRIVATE_DIR:-}" == "$RUNNER_TEMP"/servitech-destroy.* ]]; then
+            rm -rf -- "$PRIVATE_DIR"
+          fi
+          rm -f -- "$RUNNER_TEMP/servitech-destroy.auto.tfvars.json"
+          rm -f -- build/*.zip
