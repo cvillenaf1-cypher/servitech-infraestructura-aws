@@ -11,7 +11,6 @@ on:
     branches:
       - development
       - main
-  workflow_dispatch:
 
 permissions:
   actions: read
@@ -26,13 +25,10 @@ jobs:
   ci_gate:
     name: Confirmar CI y commit de despliegue
     if: >-
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       contains(fromJSON('["development","main"]'), github.event.workflow_run.head_branch))
-      ||
-      (github.event_name == 'workflow_dispatch' &&
-       contains(fromJSON('["development","main"]'), github.ref_name))
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["development","main"]'), github.event.workflow_run.head_branch)
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -52,46 +48,15 @@ jobs:
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          DISPATCH_BRANCH: ${{ github.ref_name }}
-          DISPATCH_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
-            [[ "$RUN_EVENT" == "push" && "$RUN_CONCLUSION" == "success" ]]
-            TARGET_BRANCH="$RUN_BRANCH"
-            TARGET_SHA="$RUN_SHA"
-          else
-            TARGET_BRANCH="$DISPATCH_BRANCH"
-            TARGET_SHA="$DISPATCH_SHA"
+          [[ "$EVENT_NAME" == "workflow_run" ]]
+          [[ "$RUN_EVENT" == "push" && "$RUN_CONCLUSION" == "success" ]]
 
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/servitech-ci.yml/runs?head_sha=$TARGET_SHA&event=push&per_page=100" \
-              > "$RUNNER_TEMP/ci-runs.json"
-
-            python - "$RUNNER_TEMP/ci-runs.json" "$TARGET_BRANCH" "$TARGET_SHA" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as stream:
-              result = json.load(stream)
-
-          branch, sha = sys.argv[2:4]
-          passed = any(
-              run.get("event") == "push"
-              and run.get("head_branch") == branch
-              and run.get("head_sha") == sha
-              and run.get("conclusion") == "success"
-              for run in result.get("workflow_runs", [])
-          )
-
-          if not passed:
-              raise SystemExit(
-                  "No existe una ejecución exitosa de ServiTech CI "
-                  "para este commit y rama. No se desplegará."
-              )
-          PY
-          fi
+          TARGET_BRANCH="$RUN_BRANCH"
+          TARGET_SHA="$RUN_SHA"
 
           case "$TARGET_BRANCH" in
             development) WORKSPACE="dev" ;;
@@ -165,7 +130,7 @@ jobs:
     if: >-
       needs.ci_gate.result == 'success' &&
       needs.ci_gate.outputs.should_deploy == 'true' &&
-      (needs.ci_gate.outputs.workspace == 'prod' || vars.DEPLOYMENT_READY == 'true')
+      vars.DEPLOYMENT_READY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ${{ needs.ci_gate.outputs.workspace }}
@@ -204,9 +169,9 @@ jobs:
             exit 1
           }
 
-          if [[ "$DEPLOY_WORKSPACE" == "dev" && "$DEPLOYMENT_READY" != "true" ]]; then
-            echo "DEV no está marcado como DEPLOYMENT_READY=true."
-            echo "Se omite el despliegue hasta completar la preparación administrativa y de base de datos."
+          if [[ "$DEPLOYMENT_READY" != "true" ]]; then
+            echo "El ambiente $DEPLOY_WORKSPACE no está marcado como DEPLOYMENT_READY=true."
+            echo "No se ejecutará Terraform hasta completar la preparación administrativa y de base de datos."
             exit 1
           fi
 
@@ -278,15 +243,38 @@ jobs:
           if missing:
               raise SystemExit("Faltan variables privadas obligatorias.")
 
+          allowed = {
+              "database_app_secret_kms_key_arn",
+              "database_storage_kms_key_arn",
+              "create_database_storage_kms_key",
+              "lambda4_reserved_concurrency",
+              "log_retention_days",
+              "operational_alarm_actions",
+              "sms_relevant_states",
+              "backup_configuration",
+              "backup_copy",
+              "frontend_domain",
+              "api_gateway_logging",
+          }
+          if set(config) - allowed:
+              raise SystemExit("TF_CONFIG_JSON contiene variables no admitidas.")
+
           logging = config.get("api_gateway_logging") or {}
           if not isinstance(logging, dict):
               raise SystemExit("api_gateway_logging debe ser un objeto JSON.")
-          if set(logging) - {"existing_cloudwatch_role_arn", "manage_regional_account"}:
-              raise SystemExit("api_gateway_logging contiene propiedades no admitidas.")
+          if set(logging) - {"existing_cloudwatch_role_arn"}:
+              raise SystemExit("api_gateway_logging solo admite existing_cloudwatch_role_arn.")
 
-          # DEV es el único propietario del ajuste regional de API Gateway.
-          # PROD reutiliza el rol que DEV ya dejó configurado.
-          logging["manage_regional_account"] = os.environ["DEPLOY_WORKSPACE"] == "dev"
+          # DEV administra el ajuste regional de API Gateway; PROD reutiliza el rol.
+          if (
+              os.environ["DEPLOY_WORKSPACE"] == "prod"
+              and not logging.get("existing_cloudwatch_role_arn")
+          ):
+              raise SystemExit("PROD necesita existing_cloudwatch_role_arn en TF_CONFIG_JSON.")
+
+          logging["manage_regional_account"] = (
+              os.environ["DEPLOY_WORKSPACE"] == "dev"
+          )
           config["api_gateway_logging"] = logging
 
           config.update({
@@ -328,9 +316,14 @@ jobs:
 
           terraform state list > "$PRIVATE_DIR/state-list.txt"
 
-          echo "Entradas registradas en el estado $DEPLOY_WORKSPACE:"
-          wc -l < "$PRIVATE_DIR/state-list.txt"
-          echo "Estado remoto consultado correctamente."
+          RESOURCE_COUNT="$(wc -l < "$PRIVATE_DIR/state-list.txt" | tr -d ' ')"
+          if [[ "$RESOURCE_COUNT" -eq 0 ]]; then
+            echo "El estado $DEPLOY_WORKSPACE está vacío. Se detiene para evitar crear recursos duplicados."
+            exit 1
+          fi
+
+          echo "Entradas registradas en el estado $DEPLOY_WORKSPACE: $RESOURCE_COUNT"
+          echo "Estado remoto existente verificado."
 
       - name: Validar Terraform
         working-directory: terraform
