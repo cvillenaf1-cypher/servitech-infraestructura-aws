@@ -61,9 +61,11 @@ jobs:
           set -euo pipefail
           umask 077
           private="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
-          echo "TF_PRIVATE_DIR=$private" >> "$GITHUB_ENV"
-          echo "TF_PLAN_FILE=$private/destroy.tfplan" >> "$GITHUB_ENV"
-          echo "TF_CONFIG_FILE=$private/servitech.tfvars.json" >> "$GITHUB_ENV"
+          {
+            echo "TF_PRIVATE_DIR=$private"
+            echo "TF_PLAN_FILE=$private/destroy.tfplan"
+            echo "TF_CONFIG_FILE=$private/servitech.tfvars.json"
+          } >> "$GITHUB_ENV"
           python - <<'PY'
           import json, os
           from pathlib import Path
@@ -191,9 +193,11 @@ jobs:
           set -euo pipefail
           umask 077
           private="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
-          echo "TF_PRIVATE_DIR=$private" >> "$GITHUB_ENV"
-          echo "TF_PLAN_FILE=$private/destroy.tfplan" >> "$GITHUB_ENV"
-          echo "TF_CONFIG_FILE=$private/servitech.tfvars.json" >> "$GITHUB_ENV"
+          {
+            echo "TF_PRIVATE_DIR=$private"
+            echo "TF_PLAN_FILE=$private/destroy.tfplan"
+            echo "TF_CONFIG_FILE=$private/servitech.tfvars.json"
+          } >> "$GITHUB_ENV"
           python - <<'PY'
           import json, os
           from pathlib import Path
