@@ -1,7 +1,11 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+# destroy_dev lee TF_PRIVATE_DIR al importarse; el test solo necesita un path temporal valido.
+os.environ.setdefault("TF_PRIVATE_DIR", tempfile.gettempdir())
 
 from scripts import destroy_dev
 
