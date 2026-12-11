@@ -48,7 +48,6 @@ jobs:
         shell: bash
         env:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-          TF_WORKSPACE: dev
           TF_IN_AUTOMATION: "true"
           TF_INPUT: "false"
           TF_LOG: "OFF"

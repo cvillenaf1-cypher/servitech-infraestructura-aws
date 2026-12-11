@@ -33,10 +33,38 @@ class AuditError(Exception):
     pass
 
 
-def terraform(args, failure, *, capture=True):
-    result = subprocess.run(["terraform", *args], stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+def classify_backend_error(stderr):
+    """Clasifica errores comunes sin publicar texto de AWS/Terraform."""
+    message = stderr.decode("utf-8", errors="ignore").lower()
+    if any(token in message for token in ("accessdenied", "access denied", "403 forbidden", "status code: 403")):
+        if "kms" in message or "decrypt" in message:
+            return "Acceso denegado por permisos de descifrado KMS del estado."
+        return "Acceso denegado al backend S3; revisar permisos de lectura y bloqueo."
+    if any(token in message for token in ("nosuchbucket", "no such bucket", "bucket does not exist")):
+        return "El bucket configurado para el estado no existe o no es accesible."
+    if any(token in message for token in ("nosuchkey", "no such key", "specified key does not exist")):
+        return "No se encontró el objeto de estado esperado en la ruta configurada."
+    if any(token in message for token in ("invalid location constraint", "incorrect region", "permanentredirect", "301")):
+        return "La región del backend S3 no coincide con la región del bucket."
+    if any(token in message for token in ("timeout", "timed out", "connection refused", "could not connect", "no such host")):
+        return "No se pudo establecer conexión con el backend remoto."
+    if any(token in message for token in ("lockfile", ".tflock", "conditionalrequestconflict")):
+        return "Falló el acceso al archivo de bloqueo S3 del estado."
+    if "kms" in message or "decrypt" in message:
+        return "Falló la operación de cifrado/descifrado KMS del estado."
+    return "Falló la inicialización del backend; causa no clasificada (detalle privado omitido)."
+
+
+def terraform(args, failure, *, capture=True, env=None):
+    result = subprocess.run(
+        ["terraform", *args],
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
     if result.returncode:
+        if args and args[0] == "init":
+            raise AuditError(f"{failure} {classify_backend_error(result.stderr)}")
         raise AuditError(failure)
     return result.stdout
 
@@ -85,17 +113,23 @@ def rds_summary():
 def audit():
     bucket = os.environ.get("TF_STATE_BUCKET")
     region = os.environ.get("AWS_REGION")
-    if not bucket or not region or os.environ.get("TF_WORKSPACE") != "dev":
+    configured_workspace = os.environ.get("TF_WORKSPACE")
+    if not bucket or not region or configured_workspace not in (None, "dev"):
         raise AuditError("Configuracion del backend o del workspace DEV incompleta.")
+
+    # Igual que deploy-simple.yml: init y selección explícita, sin heredar TF_WORKSPACE.
+    terraform_env = os.environ.copy()
+    terraform_env.pop("TF_WORKSPACE", None)
     terraform(["init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
                f"-backend-config=bucket={bucket}", f"-backend-config=region={region}"],
-              "No se pudo inicializar el backend DEV.", capture=False)
-    if terraform(["workspace", "show"], "No se pudo consultar el workspace.").strip() != b"dev":
+              "No se pudo inicializar el backend DEV.", capture=False, env=terraform_env)
+    terraform(["workspace", "select", "dev"], "No se pudo seleccionar el workspace DEV.", env=terraform_env)
+    if terraform(["workspace", "show"], "No se pudo consultar el workspace DEV.", env=terraform_env).strip() != b"dev":
         raise AuditError("El workspace activo no es DEV.")
-    listing = terraform(["state", "list"], "No se pudo leer el estado DEV.")
+    listing = terraform(["state", "list"], "No se pudo leer el estado DEV.", env=terraform_env)
     # El esquema local proporciona nombres públicos sin depender de qué recursos
     # siguen declarados en el HCL. No contiene valores del estado.
-    schema = json.loads(terraform(["providers", "schema", "-json"], "No se pudo leer el esquema del proveedor."))
+    schema = json.loads(terraform(["providers", "schema", "-json"], "No se pudo leer el esquema del proveedor.", env=terraform_env))
     aws_types = schema["provider_schemas"]["registry.terraform.io/hashicorp/aws"]["resource_schemas"]
     if not isinstance(aws_types, dict):
         raise AuditError("Esquema del proveedor AWS no valido.")
