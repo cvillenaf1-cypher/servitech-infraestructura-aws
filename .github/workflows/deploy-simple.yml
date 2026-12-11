@@ -13,7 +13,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: servitech-dev-deploy
+  group: servitech-primary-dev
   cancel-in-progress: false
 
 jobs:
