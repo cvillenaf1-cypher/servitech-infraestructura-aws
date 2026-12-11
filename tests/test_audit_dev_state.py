@@ -27,7 +27,6 @@ class AuditTests(unittest.TestCase):
         responses = {
             ("terraform", "init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
              "-backend-config=bucket=" + SECRET, "-backend-config=region=test"): b"",
-            ("terraform", "workspace", "select", "dev"): b"",
             ("terraform", "workspace", "show"): workspace,
             ("terraform", "state", "list"): listing,
             ("terraform", "providers", "schema", "-json"): json.dumps(schema).encode(),
@@ -40,7 +39,7 @@ class AuditTests(unittest.TestCase):
             raw = init_stdout if args[0] == "terraform" and args[1] == "init" else responses[tuple(args)]
             if args[0] == "terraform":
                 self.assertEqual(kwargs["stderr"], subprocess.PIPE)
-                self.assertNotIn("TF_WORKSPACE", kwargs["env"])
+                self.assertEqual(kwargs["env"].get("TF_WORKSPACE"), "dev")
                 error = (init_error or SECRET.encode()) if args[1] == "init" and init_error is not None else (
                     SECRET.encode() if args[1] == fail else b"")
                 if args[1] == "init":
@@ -72,7 +71,7 @@ class AuditTests(unittest.TestCase):
         ))
         code, public, calls = self.execute_audit(listing.encode())
         self.assertEqual(code, 0)
-        self.assertEqual([call[0] for call in calls], ["init", "workspace", "workspace", "state", "providers"])
+        self.assertEqual([call[0] for call in calls], ["init", "workspace", "state", "providers"])
         self.assertEqual(public.splitlines(), [
             "Total de instancias de recursos administrados: 7", "Cantidad por tipo AWS:",
             "  AWS (tipo fuera del esquema instalado): 1", "  aws_db_instance: 1", "  aws_kms_key: 1",
@@ -126,6 +125,8 @@ class AuditTests(unittest.TestCase):
     def test_backend_errors_are_classified_without_leaking_private_output(self):
         cases = (
             (b"AccessDenied: " + SECRET.encode(), "Acceso denegado al backend S3"),
+            (b"StatusCode: 403, api error Forbidden: Forbidden " + SECRET.encode(),
+             "Acceso denegado al backend S3"),
             (b"AccessDenied kms:Decrypt " + SECRET.encode(), "permisos de descifrado KMS"),
             (b"NoSuchBucket " + SECRET.encode(), "bucket configurado"),
             (b"NoSuchKey " + SECRET.encode(), "objeto de estado esperado"),
@@ -144,6 +145,9 @@ class AuditTests(unittest.TestCase):
                 self.assertIn(expected, public)
                 self.assertNotIn(SECRET, public)
 
+    def test_workflow_pins_dev_workspace_for_audit(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("TF_WORKSPACE: dev", workflow)
     def test_real_workflow_shell_cleans_private_directory_on_success_and_failure(self):
         body = textwrap.dedent(WORKFLOW.read_text(encoding="utf-8").split("        run: |\n")[1])
         stub = """
