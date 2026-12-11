@@ -64,7 +64,8 @@ def terraform(args, failure, *, capture=True, env=None):
     )
     if result.returncode:
         if args and args[0] == "init":
-            raise AuditError(f"{failure} {classify_backend_error(result.stdout + b"\\n" + result.stderr)}")
+            diagnostic = classify_backend_error(result.stdout + b"\\n" + result.stderr)
+            raise AuditError(f"{failure} {diagnostic}")
         raise AuditError(failure)
     return result.stdout
 
