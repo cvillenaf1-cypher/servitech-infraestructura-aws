@@ -7,16 +7,16 @@ resource "aws_kms_key" "backup" {
   count                   = var.backup_configuration == null ? 0 : 1
   description             = "Cifrado del vault local de ServiTech"
   enable_key_rotation     = true
-  deletion_window_in_days = 30
-  lifecycle { prevent_destroy = true }
+  deletion_window_in_days = var.allow_destroy_dev ? 7 : 30
+  lifecycle { prevent_destroy = !var.allow_destroy_dev }
 }
 
 resource "aws_backup_vault" "local" {
   count         = var.backup_configuration == null ? 0 : 1
   name          = "${local.name_prefix}-backup"
   kms_key_arn   = aws_kms_key.backup[0].arn
-  force_destroy = false
-  lifecycle { prevent_destroy = true }
+  force_destroy = var.allow_destroy_dev
+  lifecycle { prevent_destroy = !var.allow_destroy_dev }
 }
 
 resource "aws_iam_role" "backup" {
