@@ -34,11 +34,11 @@ resource "aws_db_instance" "postgres" {
   vpc_security_group_ids = [aws_security_group.rds.id]
   publicly_accessible    = false
   multi_az               = true
-  deletion_protection    = true
+  deletion_protection    = !var.allow_destroy_dev
 
   backup_retention_period   = 7
-  skip_final_snapshot       = false
-  final_snapshot_identifier = "${local.name_prefix}-postgres-final"
+  skip_final_snapshot       = var.allow_destroy_dev
+  final_snapshot_identifier = var.allow_destroy_dev ? null : "${local.name_prefix}-postgres-final"
 
   tags = {
     Name = "${local.name_prefix}-postgres"
@@ -46,7 +46,7 @@ resource "aws_db_instance" "postgres" {
 
   # El cambio de CMK exige migrar/restaurar por separado, jamás reemplazar datos.
   lifecycle {
-    prevent_destroy = true
+    prevent_destroy = !var.allow_destroy_dev
 
     precondition {
       condition = var.database_storage_kms_key_arn == null ? true : (
@@ -71,7 +71,7 @@ resource "aws_kms_key" "database_storage" {
   count                   = var.create_database_storage_kms_key ? 1 : 0
   description             = "CMK de almacenamiento RDS ServiTech"
   enable_key_rotation     = true
-  deletion_window_in_days = 30
+  deletion_window_in_days = var.allow_destroy_dev ? 7 : 30
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -105,6 +105,6 @@ resource "aws_kms_key" "database_storage" {
   })
 
   lifecycle {
-    prevent_destroy = true
+    prevent_destroy = !var.allow_destroy_dev
   }
 }
