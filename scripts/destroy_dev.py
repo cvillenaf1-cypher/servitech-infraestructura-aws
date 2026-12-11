@@ -161,7 +161,7 @@ def prepare_config():
             "database.tf ya contiene delete_automated_backups; revisar antes de continuar.")
     source = re.sub(
         r"(?m)^([ \t]*skip_final_snapshot[ \t]*=[ \t]*true[ \t]*)$",
-        r"\1\n  delete_automated_backups  = true",
+        r"(?m)^([ \t]*skip_final_snapshot[ \t]*=[ \t]*true[ \t]*)$",
         source,
         count=1,
     )
@@ -171,14 +171,14 @@ def prepare_config():
     db.write_text(source, encoding="utf-8")
 
     replace_once(root / "cognito.tf",
-                 r'^[ \t]*deletion_protection[ \t]*=[ \t]*"ACTIVE"[ \t]*,
+                 r'^[ \t]*deletion_protection[ \t]*=[ \t]*"ACTIVE"[ \t]*$',
                  '  deletion_protection = "INACTIVE"')
     for filename in ("frontend.tf", "storage.tf"):
         path = root / filename
         source = path.read_text(encoding="utf-8")
         require("force_destroy" not in source, f"{filename} ya contiene force_destroy; revisar.")
         updated, count = re.subn(
-            r'(?m)^(resource "aws_s3_bucket" "[^"]+" \{[ \t]*),
+            r'(?m)^(resource "aws_s3_bucket" "[^"]+" \{[ \t]*)$',
             r"\1\n  force_destroy = true",
             source,
         )
@@ -191,7 +191,7 @@ def prepare_config():
     for filename in ("backup.tf", "database.tf"):
         replace_once(root / filename,
                      r"^([ \t]*deletion_window_in_days[ \t]*=[ \t]*)30([ \t]*)$",
-                     r"\g<1>7\g<2>")
+                     r"^([ \t]*deletion_window_in_days[ \t]*=[ \t]*)30([ \t]*)$",
 
     monitoring = root / "monitoring.tf"
     source = monitoring.read_text(encoding="utf-8")
