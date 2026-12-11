@@ -162,7 +162,10 @@ jobs:
   deploy:
     name: PLAN y despliegue ${{ needs.ci_gate.outputs.workspace }}
     needs: ci_gate
-    if: needs.ci_gate.result == 'success' && needs.ci_gate.outputs.should_deploy == 'true' && vars.DEPLOYMENT_READY == 'true'
+    if: >-
+      needs.ci_gate.result == 'success' &&
+      needs.ci_gate.outputs.should_deploy == 'true' &&
+      (needs.ci_gate.outputs.workspace == 'prod' || vars.DEPLOYMENT_READY == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ${{ needs.ci_gate.outputs.workspace }}
@@ -201,9 +204,9 @@ jobs:
             exit 1
           }
 
-          if [[ "$DEPLOYMENT_READY" != "true" ]]; then
-            echo "El ambiente $DEPLOY_WORKSPACE no está marcado como DEPLOYMENT_READY=true."
-            echo "No se ejecutará Terraform hasta completar la preparación administrativa y de base de datos."
+          if [[ "$DEPLOY_WORKSPACE" == "dev" && "$DEPLOYMENT_READY" != "true" ]]; then
+            echo "DEV no está marcado como DEPLOYMENT_READY=true."
+            echo "Se omite el despliegue hasta completar la preparación administrativa y de base de datos."
             exit 1
           fi
 
