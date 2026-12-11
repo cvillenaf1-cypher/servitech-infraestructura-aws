@@ -855,3 +855,13 @@ esas protecciones solo de DEV y revisar un plan de retirada específico; nunca
 usar condiciones/variables en `prevent_destroy` ni desactivar protecciones
 automáticamente. Conservar también el procedimiento de transición de colas
 antiguas antes de retirar sus recursos.
+
+ 
+## Validación del despliegue automático de PROD
+
+Esta sección documenta una prueba controlada del flujo automático de producción.
+Al integrar un cambio de documentación en `main`, ServiTech CI valida el commit
+y el workflow de despliegue ejecuta el PLAN de Terraform para el workspace
+`prod`. Si las validaciones del PLAN se completan correctamente, el mismo
+PLAN se aplica automáticamente. Este cambio de documentación no modifica
+recursos de infraestructura.
