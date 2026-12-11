@@ -1,6 +1,6 @@
 name: ServiTech Destroy DEV
 
-run-name: Destroy DEV / \${{ github.run_id }}
+run-name: Destroy DEV / ${{ github.run_id }}
 
 on:
   workflow_dispatch:
@@ -25,9 +25,9 @@ jobs:
     timeout-minutes: 120
     environment: dev
     env:
-      AWS_REGION: \${{ vars.AWS_REGION }}
-      AWS_ACCOUNT_ID: \${{ vars.AWS_ACCOUNT_ID }}
-      TF_STATE_BUCKET: \${{ vars.TF_STATE_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
 
@@ -40,7 +40,7 @@ jobs:
       - name: Comprobar confirmación y rama
         shell: bash
         env:
-          CONFIRMATION: \${{ inputs.confirmation }}
+          CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == "refs/heads/development" ]] || {
@@ -73,9 +73,9 @@ jobs:
       - name: Autenticar en AWS mediante OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: \${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: \${{ vars.AWS_REGION }}
-          role-session-name: servitech-dev-destroy-\${{ github.run_id }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-destroy-${{ github.run_id }}
           mask-aws-account-id: true
 
       - name: Verificar cuenta AWS
@@ -92,8 +92,8 @@ jobs:
       - name: Preparar variables privadas
         shell: bash
         env:
-          TF_CONFIG_JSON: \${{ secrets.TF_CONFIG_JSON }}
-          DATABASE_APP_SECRET_ARN: \${{ secrets.DATABASE_APP_SECRET_ARN }}
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
         run: |
           set -euo pipefail
           umask 077
@@ -153,7 +153,7 @@ jobs:
           if text.count("deletion_protection    = true") != 1:
               raise SystemExit("Protección RDS inesperada.")
           text = text.replace("deletion_protection    = true", "deletion_protection    = false", 1)
-          old = 'skip_final_snapshot       = false\n  final_snapshot_identifier = "\${local.name_prefix}-postgres-final"'
+          old = 'skip_final_snapshot       = false\n  final_snapshot_identifier = "${local.name_prefix}-postgres-final"'
           new = 'skip_final_snapshot       = true\n  delete_automated_backups  = true\n  final_snapshot_identifier = null'
           if text.count(old) != 1:
               raise SystemExit("Configuración de snapshot RDS inesperada.")
