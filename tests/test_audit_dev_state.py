@@ -21,7 +21,7 @@ BASH = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
 
 class AuditTests(unittest.TestCase):
     def execute_audit(self, listing=b"", workspace=b"dev\n", rds=b'"available"', rds_error=b"", fail=None,
-                      init_error=None):
+                      init_error=None, init_stdout=b""):
         schema = {"provider_schemas": {"registry.terraform.io/hashicorp/aws": {
             "resource_schemas": {name: {"description": SECRET} for name in TYPES}}}}
         responses = {
@@ -37,14 +37,14 @@ class AuditTests(unittest.TestCase):
         }
 
         def fake_run(args, **kwargs):
-            raw = responses[tuple(args)]
+            raw = init_stdout if args[0] == "terraform" and args[1] == "init" else responses[tuple(args)]
             if args[0] == "terraform":
                 self.assertEqual(kwargs["stderr"], subprocess.PIPE)
                 self.assertNotIn("TF_WORKSPACE", kwargs["env"])
                 error = (init_error or SECRET.encode()) if args[1] == "init" and init_error is not None else (
                     SECRET.encode() if args[1] == fail else b"")
                 if args[1] == "init":
-                    self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                    self.assertEqual(kwargs["stdout"], subprocess.PIPE)
                 else:
                     self.assertEqual(kwargs["stdout"], subprocess.PIPE)
             else:
@@ -135,7 +135,11 @@ class AuditTests(unittest.TestCase):
         )
         for diagnostic, expected in cases:
             with self.subTest(expected=expected):
-                code, public, _ = self.execute_audit(fail="init", init_error=diagnostic)
+                # Terraform puede escribir el diagnóstico en stderr o stdout.
+                if b"PermanentRedirect" in diagnostic or b"conditional request" in diagnostic:
+                    code, public, _ = self.execute_audit(fail="init", init_stdout=diagnostic)
+                else:
+                    code, public, _ = self.execute_audit(fail="init", init_error=diagnostic)
                 self.assertEqual(code, 1)
                 self.assertIn(expected, public)
                 self.assertNotIn(SECRET, public)
