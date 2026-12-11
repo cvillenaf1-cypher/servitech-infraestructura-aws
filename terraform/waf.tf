@@ -3,7 +3,7 @@
 resource "aws_wafv2_web_acl" "frontend" {
   provider    = aws.us_east_1
   name        = "${local.name_prefix}-frontend"
-  description = "Proteccion del portal CloudFront y su comportamiento /api/*"
+  description = "Proteccion del portal CloudFront y API"
   scope       = "CLOUDFRONT"
 
   # Proteger fragmentos de Body incluidos en RuleMatchDetails.
