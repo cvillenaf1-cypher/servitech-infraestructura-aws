@@ -1,18 +1,265 @@
-name: ServiTech Retirada DEV (solo instrucciones)
+name: ServiTech Destroy DEV
+
+run-name: Destroy DEV / ${{ inputs.operation }}
 
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Generar plan o ejecutar un plan revisado
+        type: choice
+        options: [plan, destroy]
+        required: true
+      reviewed_run_id:
+        description: ID de la ejecucion PLAN revisada (solo destroy)
+        type: string
+        required: false
+      confirmation:
+        description: Escribe DESTROY-DEV para confirmar (solo destroy)
+        type: string
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: servitech-primary-dev
+  cancel-in-progress: false
+
 jobs:
-  retirement:
-    if: github.ref == 'refs/heads/development'
+  plan:
+    if: inputs.operation == 'plan' && github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    env: &destroy_env
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
     steps:
-      - name: Informar del procedimiento administrativo
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.2"
+          terraform_wrapper: false
+      - name: Preparar variables privadas
+        env:
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
+        shell: bash
         run: |
-          echo 'Retirada automatica deshabilitada. Consultar README: Retirada coordinada.'
-          echo 'Conservar snapshots, datos, secretos y el rol regional utilizado por PROD.'
-          echo 'RDS y Cognito mantienen prevent_destroy literal; no se modifica ninguna proteccion.'
+          set -euo pipefail
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
+          {
+            echo "TF_PRIVATE_DIR=$private"
+            echo "TF_PLAN_FILE=$private/destroy.tfplan"
+            echo "TF_CONFIG_FILE=$private/servitech.tfvars.json"
+          } >> "$GITHUB_ENV"
+          TF_CONFIG_FILE="$private/servitech.tfvars.json" python - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = json.loads(os.environ.get("TF_CONFIG_JSON", "{}") or "{}")
+          if not isinstance(config, dict):
+              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+          config.update({
+              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
+              "aws_region": os.environ["AWS_REGION"],
+              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
+          })
+          target = Path(os.environ["TF_CONFIG_FILE"])
+          target.write_text(json.dumps(config), encoding="utf-8")
+          target.chmod(0o600)
+          PY
+      - name: Construir paquetes Lambda
+        run: bash scripts/build_lambdas_ci.sh
+      - name: Autenticar en AWS mediante OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-destroy-plan-${{ github.run_id }}
+          mask-aws-account-id: true
+      - name: Verificar cuenta e inicializar backend DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(aws sts get-caller-identity --query Account --output text)"
+          [[ "$actual" == "$AWS_ACCOUNT_ID" && "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          [[ -n "$TF_STATE_BUCKET" && -n "$AWS_REGION" ]]
+          unset TF_WORKSPACE
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="key=lab09/dev/terraform.tfstate"
+          terraform workspace select dev
+          [[ "$(terraform workspace show)" == "dev" ]]
+      - name: Preparar configuracion temporal
+        run: python scripts/destroy_dev.py prepare
+      - name: Validar Terraform
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform validate -no-color
+      - name: Generar y revisar plan
+        run: python scripts/destroy_dev.py plan
+      - name: Cifrar plan y paquetes Lambda
+        env:
+          TF_PLAN_ENCRYPTION_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+        run: python scripts/destroy_dev.py seal
+      - name: Publicar artefacto cifrado
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-destroy-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.TF_PRIVATE_DIR }}/reviewed.enc
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+      - name: Limpiar archivos privados
+        if: always()
+        shell: bash
+        run: |
+          case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
+          rm -f -- build/*.zip
+
+  destroy:
+    if: inputs.operation == 'destroy' && github.ref == 'refs/heads/development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env: *destroy_env
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.16.2"
+          terraform_wrapper: false
+      - name: Verificar autorizacion y ejecucion PLAN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED_RUN_ID: ${{ inputs.reviewed_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CONFIRMATION" == "DESTROY-DEV" ]]
+          [[ "$REVIEWED_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/development" ]]
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REVIEWED_RUN_ID")"
+          [[ "$(jq -r .path <<<"$run")" == ".github/workflows/destroy-dev.yml" ]]
+          [[ "$(jq -r .event <<<"$run")" == "workflow_dispatch" ]]
+          [[ "$(jq -r .display_title <<<"$run")" == "Destroy DEV / plan" ]]
+          [[ "$(jq -r .head_branch <<<"$run")" == "development" ]]
+          [[ "$(jq -r .head_sha <<<"$run")" == "$GITHUB_SHA" ]]
+          [[ "$(jq -r .status <<<"$run")" == "completed" ]]
+          [[ "$(jq -r .conclusion <<<"$run")" == "success" ]]
+          attempt="$(jq -r .run_attempt <<<"$run")"
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REVIEWED_RUN_ID/attempts/$attempt/jobs")"
+          [[ "$(jq '[.jobs[] | select(.name == "plan" and .conclusion == "success")] | length' <<<"$jobs")" == "1" ]]
+          artifact="dev-destroy-plan-$REVIEWED_RUN_ID-$attempt"
+          artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REVIEWED_RUN_ID/artifacts?name=$artifact")"
+          [[ "$(jq -r .total_count <<<"$artifacts")" == "1" ]]
+          [[ "$(jq -r '.artifacts[0].expired' <<<"$artifacts")" == "false" ]]
+          echo "PLAN_ATTEMPT=$attempt" >> "$GITHUB_ENV"
+          echo "PLAN_ARTIFACT=$artifact" >> "$GITHUB_ENV"
+      - name: Preparar variables privadas
+        env:
+          TF_CONFIG_JSON: ${{ secrets.TF_CONFIG_JSON }}
+          DATABASE_APP_SECRET_ARN: ${{ secrets.DATABASE_APP_SECRET_ARN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/servitech-destroy.XXXXXXXX")"
+          {
+            echo "TF_PRIVATE_DIR=$private"
+            echo "TF_PLAN_FILE=$private/destroy.tfplan"
+            echo "TF_CONFIG_FILE=$private/servitech.tfvars.json"
+          } >> "$GITHUB_ENV"
+          TF_CONFIG_FILE="$private/servitech.tfvars.json" python - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = json.loads(os.environ.get("TF_CONFIG_JSON", "{}") or "{}")
+          if not isinstance(config, dict):
+              raise SystemExit("TF_CONFIG_JSON debe ser un objeto JSON.")
+          config.update({
+              "primary_account_id": os.environ["AWS_ACCOUNT_ID"],
+              "aws_region": os.environ["AWS_REGION"],
+              "database_app_secret_arn": os.environ["DATABASE_APP_SECRET_ARN"],
+          })
+          target = Path(os.environ["TF_CONFIG_FILE"])
+          target.write_text(json.dumps(config), encoding="utf-8")
+          target.chmod(0o600)
+          PY
+      - name: Descargar artefacto cifrado del PLAN
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.reviewed_run_id }}
+          name: ${{ env.PLAN_ARTIFACT }}
+          path: ${{ env.TF_PRIVATE_DIR }}/download
+      - name: Autenticar en AWS mediante OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: servitech-dev-destroy-${{ github.run_id }}
+          mask-aws-account-id: true
+      - name: Verificar cuenta e inicializar backend DEV
+        working-directory: terraform
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(aws sts get-caller-identity --query Account --output text)"
+          [[ "$actual" == "$AWS_ACCOUNT_ID" && "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          unset TF_WORKSPACE
+          terraform init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="key=lab09/dev/terraform.tfstate"
+          terraform workspace select dev
+          [[ "$(terraform workspace show)" == "dev" ]]
+      - name: Preparar configuracion temporal
+        run: python scripts/destroy_dev.py prepare
+      - name: Restaurar plan y paquetes cifrados
+        env:
+          TF_PLAN_ENCRYPTION_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+          REVIEWED_RUN_ID: ${{ inputs.reviewed_run_id }}
+          REVIEWED_COMMIT: ${{ github.sha }}
+        run: python scripts/destroy_dev.py restore
+      - name: Verificar plan y estado remoto
+        run: python scripts/destroy_dev.py verify
+      - name: Desactivar protecciones RDS y Cognito DEV
+        run: python scripts/destroy_dev.py disable-protections
+      - name: Aplicar exactamente el plan revisado
+        working-directory: terraform
+        run: terraform apply -input=false -lock-timeout=5m "$TF_PLAN_FILE"
+      - name: Verificar DEV vacio
+        run: python scripts/destroy_dev.py verify-empty
+      - name: Limpiar archivos privados
+        if: always()
+        shell: bash
+        run: |
+          case "${TF_PRIVATE_DIR:-}" in "$RUNNER_TEMP"/servitech-destroy.*) rm -rf -- "$TF_PRIVATE_DIR" ;; esac
+          rm -f -- build/*.zip
