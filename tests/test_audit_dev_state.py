@@ -20,13 +20,14 @@ BASH = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
 
 
 class AuditTests(unittest.TestCase):
-    def execute_audit(self, listing=b"", workspace=b"dev\n", rds=b'"available"', rds_error=b"", fail=None):
-        # Simular solo las cinco invocaciones de lectura esperadas. Ningun binario real.
+    def execute_audit(self, listing=b"", workspace=b"dev\n", rds=b'"available"', rds_error=b"", fail=None,
+                      init_error=None):
         schema = {"provider_schemas": {"registry.terraform.io/hashicorp/aws": {
             "resource_schemas": {name: {"description": SECRET} for name in TYPES}}}}
         responses = {
             ("terraform", "init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
              "-backend-config=bucket=" + SECRET, "-backend-config=region=test"): b"",
+            ("terraform", "workspace", "select", "dev"): b"",
             ("terraform", "workspace", "show"): workspace,
             ("terraform", "state", "list"): listing,
             ("terraform", "providers", "schema", "-json"): json.dumps(schema).encode(),
@@ -38,9 +39,14 @@ class AuditTests(unittest.TestCase):
         def fake_run(args, **kwargs):
             raw = responses[tuple(args)]
             if args[0] == "terraform":
-                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-                self.assertEqual(kwargs["stdout"], subprocess.DEVNULL if args[1] == "init" else subprocess.PIPE)
-                error = SECRET.encode() if args[1] == fail else b""
+                self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+                self.assertNotIn("TF_WORKSPACE", kwargs["env"])
+                error = (init_error or SECRET.encode()) if args[1] == "init" and init_error is not None else (
+                    SECRET.encode() if args[1] == fail else b"")
+                if args[1] == "init":
+                    self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                else:
+                    self.assertEqual(kwargs["stdout"], subprocess.PIPE)
             else:
                 self.assertTrue(kwargs["capture_output"])
                 error = rds_error
@@ -54,19 +60,19 @@ class AuditTests(unittest.TestCase):
         public = out.getvalue() + err.getvalue()
         for forbidden in (SECRET, "module.", "arn:", "123456789012", "AKIA", "[", "::error::"):
             self.assertNotIn(forbidden, public)
-        return code, public, [call.args[0][1] for call in cli.call_args_list]
+        return code, public, [call.args[0][1:] for call in cli.call_args_list if call.args[0][0] == "terraform"]
 
     def test_only_aggregates_and_reviewed_status_are_public(self):
         listing = "\n".join((
             "aws_db_instance." + SECRET,
-            r'module.parent["arn:aws:iam::123456789012:role/test"].module.child[0].aws_subnet.foo["x.y\"]z"]',
+            r'module.parent["arn:aws:iam::123456789012:role/test"].module.child[0].aws_subnet.foo["x.y\\"]z"]',
             'aws_subnet.bar["::error::aws_vpc.fake"]', "aws_vpc.x",
             "module.m.data.aws_s3_bucket." + SECRET, "data.aws_security_group.reader",
             "terraform_data." + SECRET, "aws_kms_key.only_in_state", "aws_canario_privado.fake",
         ))
         code, public, calls = self.execute_audit(listing.encode())
         self.assertEqual(code, 0)
-        self.assertEqual(calls, ["init", "workspace", "state", "providers", "rds"])
+        self.assertEqual([call[0] for call in calls], ["init", "workspace", "workspace", "state", "providers"])
         self.assertEqual(public.splitlines(), [
             "Total de instancias de recursos administrados: 7", "Cantidad por tipo AWS:",
             "  AWS (tipo fuera del esquema instalado): 1", "  aws_db_instance: 1", "  aws_kms_key: 1",
@@ -113,9 +119,26 @@ class AuditTests(unittest.TestCase):
                 code, public, calls = self.execute_audit(**case)
                 self.assertEqual(code, 1)
                 self.assertNotIn("recursos administrados:", public)
-                self.assertNotIn("rds", calls)
+                self.assertNotIn("rds", [call[0] for call in calls])
                 if "workspace" in case:
-                    self.assertNotIn("state", calls)
+                    self.assertNotIn("state", [call[0] for call in calls])
+
+    def test_backend_errors_are_classified_without_leaking_private_output(self):
+        cases = (
+            (b"AccessDenied: " + SECRET.encode(), "Acceso denegado al backend S3"),
+            (b"AccessDenied kms:Decrypt " + SECRET.encode(), "permisos de descifrado KMS"),
+            (b"NoSuchBucket " + SECRET.encode(), "bucket configurado"),
+            (b"NoSuchKey " + SECRET.encode(), "objeto de estado esperado"),
+            (b"PermanentRedirect " + SECRET.encode(), "región del backend S3"),
+            (b"connection timed out " + SECRET.encode(), "establecer conexión"),
+            (b"conditional request conflict .tflock " + SECRET.encode(), "archivo de bloqueo S3"),
+        )
+        for diagnostic, expected in cases:
+            with self.subTest(expected=expected):
+                code, public, _ = self.execute_audit(fail="init", init_error=diagnostic)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, public)
+                self.assertNotIn(SECRET, public)
 
     def test_real_workflow_shell_cleans_private_directory_on_success_and_failure(self):
         body = textwrap.dedent(WORKFLOW.read_text(encoding="utf-8").split("        run: |\n")[1])
@@ -144,3 +167,7 @@ python() {
         for ref in ("refs/heads/development", "refs/heads/Development", "refs/tags/development", "refs/heads/main"):
             proc = subprocess.run([BASH, "-c", guard], env=dict(os.environ, GITHUB_REF=ref))
             self.assertEqual(proc.returncode == 0, ref == "refs/heads/development")
+
+
+if __name__ == "__main__":
+    unittest.main()
