@@ -5,6 +5,10 @@ on:
   push:
     branches:
       - development
+    # No desplegar cuando el cambio solo modifica el mecanismo de retirada DEV.
+    paths-ignore:
+      - ".github/workflows/destroy-dev.yml"
+      - "scripts/destroy_dev.py"
 
   workflow_dispatch:
 
