@@ -36,7 +36,7 @@ class AuditError(Exception):
 def classify_backend_error(output):
     """Clasifica errores de stdout y stderr sin publicar texto de AWS/Terraform."""
     message = output.decode("utf-8", errors="ignore").lower()
-    if any(token in message for token in ("accessdenied", "access denied", "403 forbidden", "status code: 403")):
+    if any(token in message for token in ("accessdenied", "access denied", "403 forbidden", "status code: 403", "statuscode: 403", "api error forbidden")):
         if "kms" in message or "decrypt" in message:
             return "Acceso denegado por permisos de descifrado KMS del estado."
         return "Acceso denegado al backend S3; revisar permisos de lectura y bloqueo."
@@ -115,16 +115,14 @@ def audit():
     bucket = os.environ.get("TF_STATE_BUCKET")
     region = os.environ.get("AWS_REGION")
     configured_workspace = os.environ.get("TF_WORKSPACE")
-    if not bucket or not region or configured_workspace not in (None, "dev"):
+    if not bucket or not region or configured_workspace != "dev":
         raise AuditError("Configuracion del backend o del workspace DEV incompleta.")
 
-    # Igual que deploy-simple.yml: init y selección explícita, sin heredar TF_WORKSPACE.
+    # Fijar DEV antes de init evita que Terraform consulte primero el estado default.
     terraform_env = os.environ.copy()
-    terraform_env.pop("TF_WORKSPACE", None)
     terraform(["init", "-input=false", "-no-color", "-reconfigure", "-lockfile=readonly",
                f"-backend-config=bucket={bucket}", f"-backend-config=region={region}"],
               "No se pudo inicializar el backend DEV.", capture=True, env=terraform_env)
-    terraform(["workspace", "select", "dev"], "No se pudo seleccionar el workspace DEV.", env=terraform_env)
     if terraform(["workspace", "show"], "No se pudo consultar el workspace DEV.", env=terraform_env).strip() != b"dev":
         raise AuditError("El workspace activo no es DEV.")
     listing = terraform(["state", "list"], "No se pudo leer el estado DEV.", env=terraform_env)
