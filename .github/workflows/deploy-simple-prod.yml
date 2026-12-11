@@ -170,7 +170,7 @@ jobs:
     env:
       TARGET_BRANCH: ${{ needs.ci_gate.outputs.target_branch }}
       TARGET_SHA: ${{ needs.ci_gate.outputs.target_sha }}
-      TF_WORKSPACE: ${{ needs.ci_gate.outputs.workspace }}
+      DEPLOY_WORKSPACE: ${{ needs.ci_gate.outputs.workspace }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
@@ -203,12 +203,12 @@ jobs:
           [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
 
-          if [[ "$TF_WORKSPACE" == "dev" && "$TARGET_BRANCH" != "development" ]]; then
+          if [[ "$DEPLOY_WORKSPACE" == "dev" && "$TARGET_BRANCH" != "development" ]]; then
             echo "DEV solo puede desplegar desde development."
             exit 1
           fi
 
-          if [[ "$TF_WORKSPACE" == "prod" && "$TARGET_BRANCH" != "main" ]]; then
+          if [[ "$DEPLOY_WORKSPACE" == "prod" && "$TARGET_BRANCH" != "main" ]]; then
             echo "PROD solo puede desplegar desde main."
             exit 1
           fi
@@ -233,7 +233,7 @@ jobs:
             exit 1
           fi
 
-          echo "Cuenta AWS verificada para $TF_WORKSPACE."
+          echo "Cuenta AWS verificada para $DEPLOY_WORKSPACE."
 
       - name: Construir los siete paquetes Lambda
         shell: bash
@@ -276,7 +276,7 @@ jobs:
 
           # DEV es el único propietario del ajuste regional de API Gateway.
           # PROD reutiliza el rol que DEV ya dejó configurado.
-          logging["manage_regional_account"] = os.environ["TF_WORKSPACE"] == "dev"
+          logging["manage_regional_account"] = os.environ["DEPLOY_WORKSPACE"] == "dev"
           config["api_gateway_logging"] = logging
 
           config.update({
@@ -305,10 +305,10 @@ jobs:
             -backend-config="region=$AWS_REGION" \
             -backend-config="key=lab09/dev/terraform.tfstate"
 
-          terraform workspace select "$TF_WORKSPACE"
+          terraform workspace select "$DEPLOY_WORKSPACE"
 
-          [[ "$(terraform workspace show)" == "$TF_WORKSPACE" ]]
-          echo "Backend y workspace $TF_WORKSPACE configurados."
+          [[ "$(terraform workspace show)" == "$DEPLOY_WORKSPACE" ]]
+          echo "Backend y workspace $DEPLOY_WORKSPACE configurados."
 
       - name: Verificar estado existente
         working-directory: terraform
@@ -318,7 +318,7 @@ jobs:
 
           terraform state list > "$PRIVATE_DIR/state-list.txt"
 
-          echo "Entradas registradas en el estado $TF_WORKSPACE:"
+          echo "Entradas registradas en el estado $DEPLOY_WORKSPACE:"
           wc -l < "$PRIVATE_DIR/state-list.txt"
           echo "Estado remoto consultado correctamente."
 
@@ -338,11 +338,11 @@ jobs:
           umask 077
 
           terraform plan -input=false -lock-timeout=5m \
-            -var-file="environments/$TF_WORKSPACE.tfvars" \
+            -var-file="environments/$DEPLOY_WORKSPACE.tfvars" \
             -var-file="$TF_VAR_FILE" \
-            -out="$PRIVATE_DIR/$TF_WORKSPACE.tfplan"
+            -out="$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan"
 
-          echo "PLAN generado para $TF_WORKSPACE."
+          echo "PLAN generado para $DEPLOY_WORKSPACE."
 
       - name: Mostrar resumen del PLAN
         working-directory: terraform
@@ -351,10 +351,10 @@ jobs:
           set -euo pipefail
           umask 077
 
-          terraform show -json "$PRIVATE_DIR/$TF_WORKSPACE.tfplan" \
+          terraform show -json "$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan" \
             > "$PRIVATE_DIR/plan.json"
 
-          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" "$TF_WORKSPACE" <<'PY'
+          python - "$PRIVATE_DIR/plan.json" "$GITHUB_STEP_SUMMARY" "$DEPLOY_WORKSPACE" <<'PY'
           import json
           import sys
           from collections import Counter
@@ -459,11 +459,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Aplicando el PLAN generado para $TF_WORKSPACE."
+          echo "Aplicando el PLAN generado para $DEPLOY_WORKSPACE."
           terraform apply -input=false -lock-timeout=5m \
-            "$PRIVATE_DIR/$TF_WORKSPACE.tfplan"
+            "$PRIVATE_DIR/$DEPLOY_WORKSPACE.tfplan"
 
-          echo "Despliegue $TF_WORKSPACE completado."
+          echo "Despliegue $DEPLOY_WORKSPACE completado."
 
       - name: Limpiar archivos temporales
         if: always()
